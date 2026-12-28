@@ -2720,6 +2720,41 @@ def make_pdf(text):
     return "عملت الـ PDF بس مش قادر أبعته: " + (sent or "")[:120]
 
 
+def quick_file(text):
+    """Create a folder or file directly, without asking the model."""
+    t = (text or "").strip()
+    if not re.search("اعمل|اعملي|انشئ|انشي|create|ضيف", t, re.I):
+        return None
+    home = os.path.expanduser("~")
+    base, label = home, "الهوم"
+    if re.search("ديسكتوب|desktop", t, re.I):
+        base, label = os.path.join(home, "Desktop"), "الديسكتوب"
+    elif re.search("مستندات|documents", t, re.I):
+        base, label = os.path.join(home, "Documents"), "المستندات"
+    mf = re.search("(?:فولدر|مجلد|folder)\\s+(?:اسمه\\s+|باسم\\s+)?([A-Za-z0-9_\\-.]+)", t, re.I)
+    if mf:
+        for cand in (home, os.path.join(home, "Desktop"), os.path.join(home, "Documents")):
+            if os.path.isdir(os.path.join(cand, mf.group(1))):
+                base = cand
+                break
+    mfile = re.search("(?:ملف|file)\\s+(?:اسمه\\s+|باسم\\s+)?([A-Za-z0-9_\\-.]+)", t, re.I)
+    try:
+        if mf and mfile:
+            d = os.path.join(base, mf.group(1))
+            os.makedirs(d, exist_ok=True)
+            open(os.path.join(d, mfile.group(1)), "a").close()
+            return "عملت فولدر " + mf.group(1) + " وجواه ملف " + mfile.group(1) + "."
+        if mf:
+            os.makedirs(os.path.join(base, mf.group(1)), exist_ok=True)
+            return "عملت فولدر " + mf.group(1) + " في " + label + "."
+        if mfile:
+            open(os.path.join(base, mfile.group(1)), "a").close()
+            return "عملت ملف " + mfile.group(1) + " في " + label + "."
+    except OSError as e:
+        return "مش قادر أعملها: " + str(e)[:80]
+    return None
+
+
 def execute_action(text, _no_follow=False):
     if not _no_follow:
         _r = _follow_up(text, _ctx_load())
@@ -2736,6 +2771,9 @@ def execute_action(text, _no_follow=False):
         _rs = research_answer(text)
         if _rs:
             return _rs
+    _qf = quick_file(text)
+    if _qf:
+        return _qf
     if re.search("البطارية|بطارية|battery|الشاحن", text or "", re.I):
         return battery_status()
     if re.search("قدم على|حلل الفرصة|الفرصة دي|الوظيفة دي|جهزلي اجابة|apply for", text or "", re.I):
