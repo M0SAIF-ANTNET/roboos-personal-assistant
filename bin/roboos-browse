@@ -209,6 +209,41 @@ def main():
           return 'filled ' + (el.name || el.id || el.placeholder || '');
         })()""" % (json.dumps(field), json.dumps(value)))
         print(out or "not found")
+    elif cmd == "filljson":
+        pairs = json.loads(sys.argv[2])
+        out = js(ws, """(() => {
+          const pairs = %s;
+          const norm = s => (s||'').toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]/g,'');
+          const skip = ['hidden','submit','button','radio','checkbox','file','reset'];
+          const els = [...document.querySelectorAll('input,textarea,select')]
+            .filter(e => !skip.includes((e.type||'').toLowerCase()));
+          const lab = e => {
+            let s = '';
+            if (e.labels && e.labels.length) s += [...e.labels].map(l => l.innerText).join(' ');
+            const c = e.closest('label'); if (c) s += ' ' + c.innerText;
+            return s;
+          };
+          const hay = e => norm((e.placeholder||'') + ' ' + (e.name||'') + ' ' + (e.id||'') +
+                                ' ' + (e.getAttribute('aria-label')||'') + ' ' + lab(e));
+          const res = [];
+          for (const [cands, val] of pairs) {
+            if (!val) continue;
+            let hit = null, used = '';
+            for (const c of cands) {
+              const nc = norm(c);
+              if (!nc) continue;
+              hit = els.find(e => hay(e).includes(nc));
+              if (hit) { used = c; break; }
+            }
+            if (!hit) { res.push('miss:' + cands[0]); continue; }
+            hit.focus(); hit.value = val;
+            hit.dispatchEvent(new Event('input',{bubbles:true}));
+            hit.dispatchEvent(new Event('change',{bubbles:true}));
+            res.push('ok:' + (hit.name || hit.id || used));
+          }
+          return res.join(' ');
+        })()""" % json.dumps(pairs))
+        print(out or "nothing")
     elif cmd == "submit":
         out = js(ws, """(() => {
           const btn = [...document.querySelectorAll('button[type=submit],input[type=submit],button')]

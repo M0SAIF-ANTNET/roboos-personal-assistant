@@ -2429,12 +2429,58 @@ def _follow_up(text, ctx):
     return None
 
 
+PROFILE_FILE = os.path.join(os.path.expanduser("~"), ".local/share/jarvis/profile.json")
+
+
+def profile_json():
+    try:
+        with open(PROFILE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+PROFILE_FIELDS = [
+    (["full name", "customer name", "your name", "first name", "name", "الاسم"], "name"),
+    (["e-mail", "email", "البريد"], "email"),
+    (["phone", "mobile", "telephone", "الهاتف", "الموبايل"], "phone"),
+    (["university", "institution", "school", "الجامعة"], "university"),
+    (["major", "field of study", "department", "التخصص"], "major"),
+    (["city", "town", "المدينة"], "city"),
+    (["country", "البلد"], "country"),
+    (["github"], "github"),
+    (["linkedin"], "linkedin"),
+    (["website", "portfolio", "site"], "website"),
+]
+
+
+def autofill(text=None):
+    """Fill the open page with his standing details."""
+    prof = profile_json()
+    if not prof:
+        return "مفيش ملف بيانات محفوظ عندي."
+    pairs = [[cands, prof.get(key)] for cands, key in PROFILE_FIELDS if prof.get(key)]
+    if not pairs:
+        return "ملف بياناتك فاضي."
+    out = _browse("filljson", json.dumps(pairs, ensure_ascii=False), timeout=60)
+    ok = [x for x in (out or "").split() if x.startswith("ok:")]
+    miss = [x[5:] for x in (out or "").split() if x.startswith("miss:")]
+    if not ok:
+        return "مفيش خانة في الصفحة دي أقدر أملأها ببياناتك."
+    msg = "مليت " + str(len(ok)) + " خانة"
+    if miss:
+        msg += "، وفاضل " + str(len(miss)) + " مفيش لهم خانة في الصفحة"
+    return msg + "."
+
+
 def execute_action(text, _no_follow=False):
     if not _no_follow:
         _r = _follow_up(text, _ctx_load())
         if _r:
             return _r
         _ctx_save(last=(text or "").strip())
+    if re.search("املا بياناتي|املأ بياناتي|بياناتي الاساسية|املا الفورم ببياناتي|fill my details", text or "", re.I):
+        return autofill(text)
     _set = settings_ctl(text)
     if _set:
         return _set

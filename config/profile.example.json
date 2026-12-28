@@ -1,0 +1,18 @@
+{
+  "name": "Mohamed Abdelsamea",
+  "email": "",
+  "phone": "+201550029343",
+  "university": "Helwan National University",
+  "faculty": "Computers and Information",
+  "major": "Robotics",
+  "grad_year": "",
+  "city": "Giza",
+  "country": "Egypt",
+  "github": "https://github.com/M0SAIF-ANTNET",
+  "linkedin": "",
+  "website": "https://helix-agri.earth",
+  "headline": "Robotics and AI student, co-founder of HELIX",
+  "summary_en": "Robotics and AI student at Helwan National University, interested in computer vision and applied AI, co-founder of HELIX (agri-tech and industrial biotech).",
+  "skills": "Python, C++, ROS, PyTorch, TensorFlow, OpenCV, ESP32, Arduino, Raspberry Pi, SQL, Git, Linux, embedded systems, computer vision",
+  "experience": "Co-founder, HELIX (agri-tech, 2025-present); Software Engineer, PAPERO (part-time, Feb 2024-present)"
+}
