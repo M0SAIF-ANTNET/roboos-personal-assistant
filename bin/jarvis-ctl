@@ -1248,6 +1248,14 @@ AGENT_SYSTEM = AGENT_SYSTEM + (
 )
 
 
+AGENT_SYSTEM = AGENT_SYSTEM + (
+    "\nWhen a step needs a fact you do not have, or a command fails and you do not know the fix, run: "
+    "~/.local/bin/roboos-research \"your question\" . It searches the owner's own logged-in browser, "
+    "opens the best result and prints the page text. Use what it prints, never guess. If the output is "
+    "thin, run it again with a sharper question."
+)
+
+
 def agent_run(goal, max_steps=6, budget=200):
     """Multi-step agent loop: plan, run, look at the result, repeat until done."""
     hist = []
@@ -2572,12 +2580,39 @@ def battery_status():
     return out + "."
 
 
+def research_answer(text):
+    """Answer a question by searching his own browser, then summarising the page."""
+    q = re.sub("^(?:ابحثلي|دورلي|ابحث في جوجل|ابحثلي في جوجل|جيبلي معلومة|جيبلي اجابة|"
+               "جيبلي معلومات|دور)\\s*(?:عن|علي|على)?\\s*", "", (text or "").strip())
+    q = clean_query(q)
+    if not q:
+        return None
+    rc, out = _run_shell("~/.local/bin/roboos-research " + shlex.quote(q), timeout=150)
+    if rc != 0 or not (out or "").strip():
+        return "مش قادر أدور في النت دلوقتي."
+    try:
+        d = _llm_json("QUESTION: " + q + "\n\nPAGE TEXT:\n" + out[:2500],
+                      system="Answer the question in one short sentence in Egyptian Arabic, using only "
+                             "the page text. Reply in JSON with key say.",
+                      timeout=150, model=pick_model(q))
+        say = _clean(str(d.get("say", "")))
+        if say:
+            return say
+    except Exception as e:
+        _dbg("research_answer failed: %r" % (e,))
+    return out[:400]
+
+
 def execute_action(text, _no_follow=False):
     if not _no_follow:
         _r = _follow_up(text, _ctx_load())
         if _r:
             return _r
         _ctx_save(last=(text or "").strip())
+    if re.search("ابحثلي|دورلي|جيبلي معلومة|جيبلي اجابة|جيبلي معلومات", text or "", re.I):
+        _rs = research_answer(text)
+        if _rs:
+            return _rs
     if re.search("البطارية|بطارية|battery|الشاحن", text or "", re.I):
         return battery_status()
     if re.search("قدم على|حلل الفرصة|الفرصة دي|الوظيفة دي|جهزلي اجابة|apply for", text or "", re.I):

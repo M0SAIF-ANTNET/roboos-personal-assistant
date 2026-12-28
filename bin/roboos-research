@@ -1,0 +1,65 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""Answer a question from the owner's own logged-in browser: search, then read."""
+import json
+import re
+import subprocess
+import sys
+import urllib.parse
+
+BROWSE = "/home/shon/.local/bin/roboos-browse"
+
+
+def b(*a, timeout=90):
+    try:
+        r = subprocess.run([BROWSE] + [str(x) for x in a], capture_output=True,
+                           text=True, timeout=timeout)
+        return (r.stdout or r.stderr or "").strip()
+    except Exception as e:
+        return "ERROR %r" % (e,)
+
+
+def links():
+    raw = b("links")
+    try:
+        return json.loads(raw or "[]")
+    except Exception:
+        return []
+
+
+def main():
+    q = " ".join(sys.argv[1:]).strip()
+    if not q:
+        print("usage: roboos-research <question>")
+        return 1
+    b("open", "https://www.google.com/search?q=" + urllib.parse.quote_plus(q))
+    page = b("text")
+    out = ["SEARCH: " + q, "RESULTS PAGE:", page[:1200]]
+    skip = re.compile("google\\.|accounts\\.|policies|/intl/|youtube\\.com/|facebook\\.com/", re.I)
+    target = ""
+    for item in links():
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            u = str(item[1])
+            if "/url?q=" in u:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("q")
+                if qs and qs[0].startswith("http") and not skip.search(qs[0]):
+                    target = qs[0]
+                    break
+    if not target:
+        for item in links():
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                u = str(item[1])
+                if u.startswith("http") and not skip.search(u):
+                    target = u
+                    break
+    if target:
+        out.append("OPENED: " + target)
+        b("open", target)
+        out.append("PAGE:")
+        out.append(b("text")[:2500])
+    print("\n".join(out)[:6000])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
