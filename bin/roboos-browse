@@ -186,17 +186,39 @@ def main():
         print(out or "not found")
     elif cmd == "fill":
         field, value = sys.argv[2], sys.argv[3]
-        out = js(ws, """(() => {const f=%s, v=%s;
-          const els=[...document.querySelectorAll('input,textarea,select')];
-          const el=els.find(e=>((e.placeholder||'')+' '+(e.name||'')+' '+(e.id||'')+' '+(e.getAttribute('aria-label')||'')).toLowerCase().includes(f.toLowerCase()));
-          if(!el) return 'not found'; el.focus(); el.value=v;
-          el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
-          return 'filled '+(el.name||el.id||el.placeholder||'');})()""" % (json.dumps(field), json.dumps(value)))
+        out = js(ws, """(() => {
+          const norm = s => (s||'').toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]/g,'');
+          const f = norm(%s), v = %s;
+          const skip = ['hidden','submit','button','radio','checkbox','file','reset'];
+          const els = [...document.querySelectorAll('input,textarea,select')]
+            .filter(e => !skip.includes((e.type||'').toLowerCase()));
+          const lab = e => {
+            let s = '';
+            if (e.labels && e.labels.length) s += [...e.labels].map(l => l.innerText).join(' ');
+            const c = e.closest('label'); if (c) s += ' ' + c.innerText;
+            return s;
+          };
+          const hay = e => norm((e.placeholder||'') + ' ' + (e.name||'') + ' ' + (e.id||'') +
+                                ' ' + (e.getAttribute('aria-label')||'') + ' ' + lab(e));
+          let el = els.find(e => f && hay(e).includes(f));
+          if (!el && f.length >= 4) el = els.find(e => hay(e).includes(f.slice(0, 6)));
+          if (!el) return 'not found';
+          el.focus(); el.value = v;
+          el.dispatchEvent(new Event('input',{bubbles:true}));
+          el.dispatchEvent(new Event('change',{bubbles:true}));
+          return 'filled ' + (el.name || el.id || el.placeholder || '');
+        })()""" % (json.dumps(field), json.dumps(value)))
         print(out or "not found")
     elif cmd == "submit":
-        ws.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-        ws.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-        print("submitted")
+        out = js(ws, """(() => {
+          const btn = [...document.querySelectorAll('button[type=submit],input[type=submit],button')]
+            .find(b => b.offsetParent !== null);
+          if (btn) { btn.click(); return 'clicked submit button'; }
+          const f = document.querySelector('form');
+          if (f) { if (f.requestSubmit) f.requestSubmit(); else f.submit(); return 'submitted form'; }
+          return 'no form';
+        })()""")
+        print(out or "no form")
     elif cmd == "shot":
         path = sys.argv[2]
         r = ws.call("Page.captureScreenshot", {"format": "png"}, 40)

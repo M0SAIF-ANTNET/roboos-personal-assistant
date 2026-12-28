@@ -1223,6 +1223,21 @@ AGENT_SYSTEM = AGENT_SYSTEM + ("\nلو الهدف فيه أكتر من جزء، 
     "ومتقولش done غير لما الكل يخلص. لو الجزء الحالي خلص وفاضل جزء، حط done=false وكمل على اللي بعده.")
 
 
+AGENT_SYSTEM = AGENT_SYSTEM + (
+    "\nTo do anything in the owner's browser, drive it from bash with this CLI:\n"
+    "  ~/.local/bin/roboos-browse open URL\n"
+    "  ~/.local/bin/roboos-browse text\n"
+    "  ~/.local/bin/roboos-browse links\n"
+    "  ~/.local/bin/roboos-browse click TARGET\n"
+    "  ~/.local/bin/roboos-browse fill FIELD VALUE\n"
+    "  ~/.local/bin/roboos-browse submit\n"
+    "  ~/.local/bin/roboos-browse eval JS\n"
+    "A form is filled one field at a time with fill, then submitted with submit. Always read the page "
+    "first with text so you use the real field names, never guess them. Quote every argument that "
+    "contains a space or Arabic. Read the output of each command before choosing the next one."
+)
+
+
 def agent_run(goal, max_steps=6, budget=200):
     """Multi-step agent loop: plan, run, look at the result, repeat until done."""
     hist = []
