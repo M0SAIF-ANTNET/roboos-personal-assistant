@@ -1332,7 +1332,12 @@ def agent_run(goal, max_steps=6, budget=200):
         if say:
             _conlog("STEP", "الخطوة %d: %s" % (step + 1, say))
         _conlog("STEP", cmd)
-        rc, out = _run_shell(cmd)
+        _scratch = os.path.join(os.path.expanduser("~"), ".local/share/jarvis/scratch")
+        try:
+            os.makedirs(_scratch, exist_ok=True)
+        except OSError:
+            pass
+        rc, out = _run_shell("cd " + shlex.quote(_scratch) + " && " + cmd)
         _dbg("agent step %d cmd=%r rc=%s out=%r" % (step, cmd, rc, out[:180]))
         _conlog("STEP", "rc=" + str(rc) + " " + (out or "")[:160])
         hist.append("$ " + cmd + "\n(rc=" + str(rc) + ") " + out[:600])
