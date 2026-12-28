@@ -1,0 +1,2838 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+import os, re, sys, json, time, shlex, shutil, socket, struct, subprocess, threading
+import numpy as np
+import sounddevice as sd
+import requests
+
+try:
+    from PySide6.QtWidgets import QApplication, QWidget, QLabel, QHBoxLayout
+    from PySide6.QtCore import Qt, QTimer, Signal, QObject
+    from PySide6.QtGui import QPainter, QColor, QBrush, QLinearGradient
+    QT_ERROR = None
+except ImportError as e:  # reported by `jarvis-ctl doctor`; the overlay needs Qt
+    QT_ERROR = e
+    QWidget = QObject = object
+    Signal = lambda *a, **k: None  # noqa: E731
+
+
+def _load_config():
+    """Load KEY=VALUE lines from ~/.config/jarvis/jarvis.env (real env vars win)."""
+    path = os.path.expanduser(os.environ.get("JARVIS_CONFIG", "~/.config/jarvis/jarvis.env"))
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    except OSError:
+        pass
+
+
+_load_config()
+
+STATE_DIR = os.path.expanduser(os.environ.get("JARVIS_HOME", "~/.local/share/jarvis"))
+LOCK_FILE = os.path.join(STATE_DIR, "jarvis.lock")
+SOCK_PATH = os.environ.get("JARVIS_SOCK", os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "jarvis.sock"))
+def _default_voice():
+    for path in (os.path.join(STATE_DIR, "voices", "en_US-ryan-high.onnx"),          # installed by install.sh
+                 "/usr/share/piper-voices/en/en_US/ryan/high/en_US-ryan-high.onnx"):  # Arch piper-voices pkg
+        if os.path.exists(path):
+            return path
+    return os.path.join(STATE_DIR, "voices", "en_US-ryan-high.onnx")
+
+
+VOICE_MODEL = os.environ.get("JARVIS_VOICE") or _default_voice()
+SESSION = os.environ.get("XDG_SESSION_TYPE", "wayland" if os.environ.get("WAYLAND_DISPLAY") else "x11")
+LLM_MODEL = os.environ.get("JARVIS_LLM", "qwen2.5:3b")
+POWER = os.environ.get("JARVIS_POWER", "1") == "1"
+CONFIRM = os.environ.get("JARVIS_CONFIRM", "1") == "1"
+OLLAMA_URL = os.environ.get("JARVIS_OLLAMA_URL", "http://localhost:11434")
+
+
+
+def _dbg(msg):
+    try:
+        with open("/tmp/jarvis-debug.log", "a") as f:
+            f.write(time.strftime("%H:%M:%S ") + str(msg) + "\n")
+    except Exception:
+        pass
+
+
+def transcribe_fast(audio_f32):
+    """Sends normalized float32 audio to the warm VRAM daemon."""
+    peak = np.max(np.abs(audio_f32)) if audio_f32.size else 0
+    if peak > 0:
+        audio_f32 = (audio_f32 / peak) * 0.9
+    payload = audio_f32.astype(np.float32).tobytes()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(90)
+        s.connect(SOCK_PATH)
+        s.sendall(struct.pack("!I", len(payload)) + payload)
+        # Daemon closes the connection after replying; read until EOF.
+        buf = bytearray()
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return buf.decode("utf-8", errors="ignore").strip()
+
+
+def _run_ok(argv, **kw):
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=15, **kw).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def typing_tools():
+    """Typing methods usable in this session, best first."""
+    tools = []
+    if shutil.which("ydotool"):
+        tools.append("ydotool")            # works everywhere, needs ydotoold + /dev/uinput access
+    if SESSION == "wayland" and shutil.which("wtype"):
+        tools.append("wtype")              # wlroots compositors (Sway, Hyprland, ...)
+    if SESSION == "x11" and shutil.which("xdotool"):
+        tools.append("xdotool")
+    return tools
+
+
+def inject_text(text):
+    """Types text into the focused window (Wayland or X11), falling back to a clipboard paste."""
+    if not text:
+        return
+    clean = text.strip() + " "
+    for tool in typing_tools():
+        argv = {"ydotool": ["ydotool", "type", "--key-delay", "1", clean],
+                "wtype": ["wtype", clean],
+                "xdotool": ["xdotool", "type", "--delay", "1", clean]}[tool]
+        if _run_ok(argv):
+            return
+    # Last resort: copy to clipboard and press Ctrl+V.
+    if SESSION == "wayland" and _run_ok(["wl-copy", clean]):
+        _run_ok(["ydotool", "key", "29:1", "47:1", "47:0", "29:0"]) or _run_ok(["wtype", "-M", "ctrl", "v", "-m", "ctrl"])
+    elif _run_ok(["xclip", "-selection", "clipboard"], input=clean.encode()):
+        _run_ok(["xdotool", "key", "ctrl+v"])
+
+
+def play_chime(kind="start"):
+    try:
+        fs = 44100
+        t = np.linspace(0, 0.12, int(fs * 0.12), False)
+        f1, f2 = (540, 810) if kind == "start" else (660, 440)
+        tone1 = np.sin(f1 * 2 * np.pi * t[:len(t) // 2])
+        tone2 = np.sin(f2 * 2 * np.pi * t[len(t) // 2:])
+        wave = np.concatenate([tone1, tone2]) * np.exp(-t * 14) * 0.22
+        sd.play(wave.astype(np.float32), fs, blocking=False)
+    except Exception:
+        pass
+
+
+class WorkerSignals(QObject):
+    state_changed = Signal(str, str)
+    level_changed = Signal(float)
+    finished = Signal()
+
+
+class SiriPill(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setFixedSize(560, 64)
+
+        self.state = "listening"
+        self.level = 0.0
+        self.phase = 0.0
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(70, 12, 22, 12)
+        self.label = QLabel("Listening...")
+        self.label.setWordWrap(True)
+        self.label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.label.setStyleSheet(
+            "color: white; font-size: 14px; font-weight: 600; font-family: 'Noto Sans', sans-serif;"
+        )
+        layout.addWidget(self.label)
+
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.move(screen.x() + (screen.width() - self.width()) // 2,
+                  screen.y() + screen.height() - 100)
+
+        self.anim_timer = QTimer(self)
+        self.anim_timer.timeout.connect(self.animate)
+        self.anim_timer.start(30)
+
+    def animate(self):
+        self.phase += 0.25
+        self.update()
+
+    def set_state(self, state, text):
+        self.state = state
+        text = str(text or "")
+        self.label.setText(text)
+        self._fit(text)
+        self.update()
+
+    def _fit(self, text):
+        try:
+            scr = QApplication.primaryScreen().availableGeometry()
+            maxw = min(820, max(420, int(scr.width() * 0.55)))
+            self.label.setFixedWidth(maxw - 92)
+            fm = self.label.fontMetrics()
+            r = fm.boundingRect(0, 0, maxw - 92, 3000, Qt.TextWordWrap, text or " ")
+            h = min(max(64, r.height() + 30), int(scr.height() * 0.6))
+            self.setFixedSize(maxw, h)
+            self.move(scr.x() + (scr.width() - maxw) // 2, scr.y() + scr.height() - h - 40)
+        except Exception:
+            pass
+
+    def set_level(self, lvl):
+        self.level = max(0.0, min(1.0, lvl))
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setBrush(QBrush(QColor(18, 20, 28, 235)))
+        p.setPen(QColor(255, 255, 255, 35))
+        p.drawRoundedRect(2, 2, self.width() - 4, self.height() - 4, 30, 30)
+
+        cx, cy = 34, self.height() // 2
+        pulse = (np.sin(self.phase) * 3) if self.state != "listening" else (self.level * 12)
+        radius = 12 + pulse
+
+        grad = QLinearGradient(cx - 18, cy - 18, cx + 18, cy + 18)
+        if self.state == "listening":
+            grad.setColorAt(0, QColor(0, 210, 255, 220))
+            grad.setColorAt(1, QColor(140, 80, 255, 220))
+        elif self.state == "thinking":
+            grad.setColorAt(0, QColor(255, 160, 0, 220))
+            grad.setColorAt(1, QColor(255, 60, 120, 220))
+        else:
+            grad.setColorAt(0, QColor(0, 230, 140, 220))
+            grad.setColorAt(1, QColor(0, 160, 255, 220))
+
+        p.setBrush(QBrush(grad))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(int(cx - radius), int(cy - radius), int(radius * 2), int(radius * 2))
+        p.end()
+
+
+def synthesize(text):
+    """Returns (int16 samples, sample_rate) for text, or (None, 0). Prefers Piper's Python API."""
+    if not text or not os.path.exists(VOICE_MODEL):
+        return None, 0
+    try:
+        from piper import PiperVoice  # pip package installed by install.sh
+        voice = PiperVoice.load(VOICE_MODEL)
+        chunks = list(voice.synthesize(text))
+        if chunks:
+            return np.concatenate([c.audio_int16_array for c in chunks]), chunks[0].sample_rate
+    except ImportError:
+        pass
+    except Exception:
+        return None, 0
+    # Fallback: a system Piper binary (e.g. Arch's piper-tts-bin).
+    for exe in ("piper-tts", "piper"):
+        if shutil.which(exe):
+            try:
+                rate = json.load(open(VOICE_MODEL + ".json"))["audio"]["sample_rate"]
+            except Exception:
+                rate = 22050
+            res = subprocess.run([exe, "--model", VOICE_MODEL, "--output_raw"], input=text.encode(),
+                                 capture_output=True, timeout=60)
+            if res.returncode == 0 and res.stdout:
+                return np.frombuffer(res.stdout, dtype=np.int16), rate
+    return None, 0
+
+
+EDGE_VOICE = os.environ.get("JARVIS_EDGE_VOICE", "ar-EG-ShakirNeural")
+_EDGE_OK = True
+
+
+_AR_CH = re.compile("[\u0600-\u06FF]")
+_EN_CH = re.compile("[A-Za-z]")
+EN_VOICE = os.environ.get("JARVIS_EN_VOICE", "en-US-GuyNeural")
+
+
+def _split_langs(text):
+    """Split into (lang, chunk) runs so English words get an English voice."""
+    out, cur, cur_lang = [], [], None
+    for ch in text:
+        if _AR_CH.match(ch):
+            lang = "ar"
+        elif _EN_CH.match(ch):
+            lang = "en"
+        else:
+            lang = cur_lang
+        if cur_lang is None:
+            cur_lang = lang or "ar"
+            cur.append(ch)
+            continue
+        if lang and lang != cur_lang:
+            out.append((cur_lang, "".join(cur)))
+            cur, cur_lang = [ch], lang
+        else:
+            cur.append(ch)
+    if cur:
+        out.append((cur_lang or "ar", "".join(cur)))
+    merged = []
+    for lang, chunk in out:
+        if merged and len(chunk.strip()) < 2:
+            merged[-1] = (merged[-1][0], merged[-1][1] + chunk)
+        else:
+            merged.append((lang, chunk))
+    return [(l, ch) for l, ch in merged if ch.strip()]
+
+
+def _tts_one(text, lang, cdir):
+    """One mp3 for one language run. Edge first, gTTS as backup."""
+    import hashlib
+    voice = EDGE_VOICE if lang == "ar" else EN_VOICE
+    key = hashlib.md5((voice + "|" + text).encode("utf-8")).hexdigest()
+    mp3 = os.path.join(cdir, key + ".mp3")
+    if os.path.exists(mp3) and os.path.getsize(mp3) > 500:
+        return mp3
+    try:
+        from gtts import gTTS
+        gTTS(text=text, lang=("ar" if lang == "ar" else "en"), slow=False).save(mp3)
+        if os.path.exists(mp3) and os.path.getsize(mp3) > 500:
+            return mp3
+    except Exception as e:
+        _dbg("gtts failed (%s): %r" % (lang, e))
+    try:
+        import asyncio
+        import edge_tts
+
+        for _try in (1, 2):
+            try:
+                async def _save():
+                    await asyncio.wait_for(edge_tts.Communicate(text, voice).save(mp3), timeout=6)
+                asyncio.run(_save())
+            except Exception as e:
+                _dbg("edge try %d failed (%s): %r" % (_try, lang, e))
+                continue
+            if os.path.exists(mp3) and os.path.getsize(mp3) > 500:
+                return mp3
+    except Exception as e:
+        _dbg("edge failed (%s): %r" % (lang, e))
+    return None
+
+
+def _edge_say(text):
+    """Speak with Microsoft's neural voices, switching voice per language run."""
+    global _EDGE_OK
+    if not _EDGE_OK or not EDGE_VOICE:
+        return False
+    try:
+        import wave
+        cdir = "/tmp/jarvis-tts-cache"
+        os.makedirs(cdir, exist_ok=True)
+        segs = _split_langs(text) or [("ar", text)]
+        files = []
+        for lang, chunk in segs:
+            got = _tts_one(chunk, lang, cdir)
+            if got:
+                files.append(got)
+        if not files:
+            return False
+        if len(files) == 1:
+            src = files[0]
+        else:
+            lst = os.path.join(cdir, "list.txt")
+            with open(lst, "w") as f:
+                for fp in files:
+                    f.write("file '%s'\n" % fp)
+            src = os.path.join(cdir, "joined.mp3")
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat",
+                            "-safe", "0", "-i", lst, "-c", "copy", src],
+                           check=True, timeout=25)
+        wav = "/tmp/jarvis-tts.wav"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src,
+                        "-ar", "24000", "-ac", "1", wav], check=True, timeout=25)
+        with wave.open(wav) as w:
+            data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+            rate = w.getframerate()
+        sd.play(data, rate, blocking=True)
+        return True
+    except Exception as e:
+        _dbg("edge tts failed: %r" % (e,))
+        return False
+
+
+DIAC = re.compile("[\u064b-\u0652\u0670\u0640]")
+
+
+_ALREADY_SPOKEN = [False]
+
+
+def _steps_visible():
+    p = os.path.expanduser("~/.local/share/jarvis/show_steps")
+    try:
+        with open(p) as f:
+            return f.read().strip() != "0"
+    except OSError:
+        return False
+
+
+def speak(text):
+    """One voice only: Google Arabic. No second engine, ever."""
+    if _ALREADY_SPOKEN[0]:
+        _ALREADY_SPOKEN[0] = False
+        return
+    try:
+        text = DIAC.sub("", str(text or "")).strip()
+        if not text:
+            return
+        if not _edge_say(text):
+            _dbg("tts: falling back to local voice for %r" % text[:40])
+            audio, rate = synthesize(text)
+            if audio is not None:
+                sd.play(audio, rate, blocking=True)
+    except Exception as e:
+        _dbg("tts error: %r" % (e,))
+
+
+# Optional: set JARVIS_CITY (e.g. "Hyderabad") in the environment; otherwise wttr.in guesses from your IP.
+WEATHER_CITY = os.environ.get("JARVIS_CITY", "")
+WEATHER_WORDS = re.compile(r"\b(weather|temperature|forecast|rain|raining|umbrella|sunny|humid|humidity|"
+                           r"hot|cold|snow|wind|windy|cloudy|degrees)\b")
+MEDIA_FAST = re.compile(r"^(?:jarvis\s+)?(pause|play|resume|stop|next|skip|previous|back)"
+                        r"(?:\s+(?:the\s+)?(?:song|track|music|video|media))?$")
+MEDIA_ACTION = {"pause": ("pause", "Paused."), "play": ("play", "Playing."), "resume": ("play", "Resuming."),
+                "stop": ("stop", "Stopped."), "next": ("next", "Next track."), "skip": ("next", "Skipped."),
+                "previous": ("previous", "Previous track."), "back": ("previous", "Previous track.")}
+
+
+def fetch_weather():
+    """Short plain-text weather summary for the LLM, or '' if unavailable."""
+    try:
+        d = requests.get(f"https://wttr.in/{WEATHER_CITY}?format=j1", timeout=6).json()
+        cur = d["current_condition"][0]
+        place = d["nearest_area"][0]["areaName"][0]["value"]
+        parts = [f"Weather in {place} now: {cur['weatherDesc'][0]['value']}, {cur['temp_C']} degrees "
+                 f"(feels like {cur['FeelsLikeC']} degrees), humidity {cur['humidity']}%."]
+        for label, day in zip(["Today", "Tomorrow"], d["weather"][:2]):
+            rain = max(int(h.get("chanceofrain", 0)) for h in day["hourly"])
+            parts.append(f"{label}: low {day['mintempC']} degrees, high {day['maxtempC']} degrees, "
+                         f"chance of rain up to {rain}%.")
+        return " ".join(parts)
+    except Exception:
+        return ""
+
+
+def volume(change):
+    """change: '+10%', '-10%', '40%' or 'mute'. Uses pactl (PulseAudio/PipeWire) or wpctl (WirePlumber)."""
+    if shutil.which("pactl"):
+        if change == "mute":
+            return _run_ok(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+        return _run_ok(["pactl", "set-sink-volume", "@DEFAULT_SINK@", change])
+    if shutil.which("wpctl"):
+        if change == "mute":
+            return _run_ok(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        wp = change[1:-1] + "%" + change[0] if change[0] in "+-" else change  # wpctl wants 10%+ / 10%-
+        return _run_ok(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", wp])
+    return False
+
+
+def _volume_example():
+    if "pactl" in ALLOWED_CMDS:
+        return "pactl set-sink-volume @DEFAULT_SINK@ 50%"
+    return "wpctl set-volume @DEFAULT_AUDIO_SINK@ 50%"
+
+
+def _desktop_name():
+    return os.environ.get("XDG_CURRENT_DESKTOP", "").replace(":", " ") or "desktop"
+
+
+
+# ---- power mode: run any shell command on this machine ----------------------
+DENY_PATTERNS = (
+    r"rm\s+(-[a-zA-Z]+\s+)*/(\s|$)", r"mkfs", r"dd\b.*of=/dev/[sh]d", r":\(\)\s*\{",
+    r">\s*/dev/[sh]d", r"\bshutdown\b", r"\breboot\b", r"\bpoweroff\b",
+)
+
+
+def _denied(cmd):
+    c = str(cmd)
+    if re.search("your_|xxxx|placeholder|v=your", c, re.I):
+        return True
+    if re.search(r"\b(apt|apt-get|snap|pip3?|npm|flatpak)\s+(install|add)\b|\bwget\b",
+                 c, re.I):
+        return True
+    return _denied_orig(cmd)
+
+
+def _denied_orig(cmd):
+    return any(re.search(p, cmd) for p in DENY_PATTERNS)
+
+
+def _record_utterance(max_chunks=80):
+    """Record one short utterance from the mic; returns float32 audio or None."""
+    fs, chunk = 16000, 1600
+    with sd.InputStream(samplerate=fs, channels=1, dtype="int16") as stream:
+        noise = [rms_of(stream.read(chunk)[0]) for _ in range(2)]
+        thr = max(float(np.mean(noise)), 20.0) * 2.1
+        chunks, spoken, silent = [], False, 0
+        for _ in range(max_chunks):
+            data, _ = stream.read(chunk)
+            chunks.append(data)
+            if rms_of(data) > thr:
+                spoken, silent = True, 0
+            elif spoken:
+                silent += 1
+                if silent >= 8:
+                    break
+            elif len(chunks) > 30:
+                break
+        if not spoken:
+            return None
+        return np.concatenate(chunks, axis=0).flatten().astype(np.float32)
+
+
+BIG_MODEL = os.environ.get("JARVIS_LLM_BIG", "")
+CODE_MODEL = os.environ.get("JARVIS_LLM_CODE", "")
+BIG_WORDS = re.compile("اشرح|اشرحي|ليه|ازاي|إزاي|ازاى|خطط|خطة|حلل|قارن|لخص|صحح|راجع|فسر|فكر|اقترح")
+CODE_WORDS = re.compile("كود|برمج|برمجة|سكريبت|بايثون|جافا|جافاسكريبت|دالة|فانكشن|ريبو|git|commit|bug|error|ايرور|api|database|sql|html|css|react|node")
+
+
+def pick_model(text):
+    """Simple asks go to the fast model; code and hard asks to the bigger one."""
+    t = (text or "").strip()
+    if CODE_MODEL and CODE_WORDS.search(t):
+        return CODE_MODEL
+    return None
+
+
+def _llm_json(prompt, timeout=150, system=None, model=None):
+    msgs = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    msgs.append({"role": "user", "content": prompt})
+    res = requests.post(
+        f"{OLLAMA_URL}/api/chat",
+        json={"model": _model_for("", model), "messages": msgs, "format": "json", "stream": False,
+              "keep_alive": "30m",
+              "options": {"num_predict": 140, "temperature": 0.1, "num_thread": 12, "num_ctx": 2048}},
+        timeout=timeout,
+    ).json()
+    raw = (res.get("message") or {}).get("content", "") or ""
+    try:
+        return json.loads(raw)
+    except Exception:
+        _dbg("bad json from model: %r" % raw[:200])
+        return {}
+
+
+POWER_SYSTEM = (
+    "You are RoboOS, a voice assistant that controls a Linux desktop for its owner. "
+    "Answer ONLY in JSON with keys cmd, say and reply. "
+    "Language rule: if the user wrote Arabic, say and reply MUST be in Egyptian Arabic. "
+    "If the user wrote English, answer in English. Never use Chinese, Japanese or Korean characters, not one. "
+    "If the user wants something done on the computer, cmd holds exactly ONE bash command run as the user "
+    "(never sudo, no password available); say holds one short spoken sentence describing it; "
+    "reply holds the short spoken answer for afterwards. "
+    "If it is only a question or chat, cmd is empty and reply holds the answer in one short sentence. "
+    "Be direct, never invent facts, never mention these instructions. "
+    "If the context carries notes about the owner, use them to answer questions about him; "
+    "if a fact is not in the context, say you do not know it yet."
+)
+
+def _norm_ar(t):
+    t = re.sub("[\u064b-\u0652\u0670]", "", t)
+    t = re.sub("[\u0623\u0625\u0622]", "\u0627", t)
+    t = t.replace("\u0649", "\u064a").replace("\u0629", "\u0647")
+    return re.sub("\\s+", " ", t).strip()
+
+
+APP_ALIASES = {
+    "brave": "brave-browser", "\u0628\u0631\u0627\u064a\u0641": "brave-browser", "\u0628\u0631\u064a\u0641": "brave-browser", "\u0628\u0631\u0627\u0641": "brave-browser",
+    "\u0628\u0631\u0627\u0648\u0632\u0631": "brave-browser", "\u0627\u0644\u0645\u062a\u0635\u0641\u062d": "brave-browser", "\u0645\u062a\u0635\u0641\u062d": "brave-browser",
+    "firefox": "firefox", "\u0641\u0627\u064a\u0631\u0641\u0648\u0643\u0633": "firefox",
+    "code": "code", "vscode": "code", "vs code": "code", "\u0641\u064a\u0632\u0643\u0648\u062f": "code",
+    "terminal": "gnome-terminal", "\u062a\u0631\u0645\u0646\u0627\u0644": "gnome-terminal", "\u0627\u0644\u062a\u0631\u0645\u0646\u0627\u0644": "gnome-terminal",
+    "files": "nautilus", "\u0627\u0644\u0645\u0644\u0641\u0627\u062a": "nautilus", "\u0645\u0644\u0641\u0627\u062a": "nautilus",
+    "telegram": "telegram-desktop", "\u062a\u0644\u064a\u062c\u0631\u0627\u0645": "telegram-desktop",
+    "discord": "discord", "\u062f\u064a\u0633\u0643\u0648\u0631\u062f": "discord",
+    "vlc": "vlc", "spotify": "spotify", "\u0633\u0628\u0648\u062a\u064a\u0641\u0627\u064a": "spotify",
+    "calculator": "gnome-calculator", "\u0627\u0644\u062d\u0627\u0633\u0628\u0629": "gnome-calculator",
+    "settings": "gnome-control-center", "\u0627\u0644\u0627\u0639\u062f\u0627\u062f\u0627\u062a": "gnome-control-center",
+}
+APP_ALIASES.update({"vs code": "code", "vscode": "code", "في اس كود": "code",
+                    "visual studio code": "code", "الكود": "code", "كود": "code",
+                    "بريف": "brave-browser", "برايف": "brave-browser",
+                    "براوزر": "brave-browser", "المتصفح": "brave-browser",
+                    "brave": "brave-browser", "براف": "brave-browser"})
+
+_OPEN_RE = re.compile("^(?:open|launch|start|run|افتح|شغل|خش|ادخل|روح|يلا)\\s+(?:على\\s+|في\\s+)?(.{2,40})$")
+
+ALT = {
+    "brave-browser": ["brave-browser", "brave", "brave-browser-stable"],
+    "code": ["code", "codium"],
+    "telegram-desktop": ["telegram-desktop", "telegram"],
+    "gnome-terminal": ["gnome-terminal", "kgx", "x-terminal-emulator"],
+    "gnome-calculator": ["gnome-calculator", "kcalc"],
+    "gnome-control-center": ["gnome-control-center", "systemsettings"],
+    "nautilus": ["nautilus", "thunar", "nemo"],
+}
+
+
+def _which_any(names):
+    for n in names:
+        w = shutil.which(n)
+        if w:
+            return w
+    return None
+
+
+def _desktop_id(name):
+    dirs = ["/usr/share/applications", "/usr/local/share/applications",
+            os.path.expanduser("~/.local/share/applications"),
+            "/var/lib/flatpak/exports/share/applications",
+            os.path.expanduser("~/.local/share/flatpak/exports/share/applications")]
+    want = _norm_ar(name)
+    if not want:
+        return None
+    best = None
+    for d in dirs:
+        try:
+            files = os.listdir(d)
+        except OSError:
+            continue
+        for f in files:
+            if not f.endswith(".desktop"):
+                continue
+            base = _norm_ar(f[:-8].lower().split(".")[-1])
+            full = _norm_ar(f[:-8].lower())
+            if want == base or want == full:
+                return f[:-8]
+            if (want in full or full.startswith(want)) and best is None:
+                best = f[:-8]
+    return best
+
+
+def try_open_app(text):
+    """Instant app launch with no model call. Returns a reply or None."""
+    t = re.sub(r"^(?:hey |\u064a\u0627 )?(?:jarvis|\u0631\u0648\u0628\u0648\u0633)[,\\s]+", "", text.strip(), flags=re.I)
+    m = _OPEN_RE.match(_norm_ar(t.strip().lower()))
+    if not m:
+        return None
+    name = m.group(1).strip().strip(" .؟?!")
+    m2 = re.search("(?:على|علي|في|بـ|ب)\\s+(.{2,30})$", name)
+    if m2:
+        name = m2.group(1).strip()
+    name = re.sub("^ال", "", name).strip()
+    binary = APP_ALIASES.get(name) or name
+    path = _which_any(ALT.get(binary, [binary]))
+    if not path:
+        for alias, b in APP_ALIASES.items():
+            if alias and _norm_ar(alias) in name:
+                path = _which_any(ALT.get(b, [b]))
+                if path:
+                    name = alias
+                    break
+    if path:
+        try:
+            subprocess.Popen([path], start_new_session=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            _dbg("opened app %r via %r" % (name, path))
+            return "\u0641\u062a\u062d\u062a " + name + "."
+        except OSError:
+            pass
+    did = _desktop_id(name)
+    if did and shutil.which("gtk-launch"):
+        try:
+            subprocess.Popen(["gtk-launch", did], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
+            _dbg("opened app %r via desktop %r" % (name, did))
+            return "\u0641\u062a\u062d\u062a " + name + "."
+        except OSError:
+            pass
+    return None
+
+
+CJK = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+
+
+def _clean(t):
+    t = CJK.sub(" ", str(t or ""))
+    return re.sub("\\s+", " ", t).strip()
+
+
+AGENT_SYSTEM = (
+    "You are RoboOS, an autonomous agent controlling the owner's Linux desktop. You achieve a goal in steps. "
+    "Every reply is ONLY JSON with keys: thought, command, done, say. "
+    "thought: one short sentence of reasoning. command: exactly one bash command to run now, or empty. "
+    "done: true when the goal is finished (or needs nothing more), else false. "
+    "say: what you tell the owner out loud, in Egyptian Arabic, one short sentence. "
+    "Rules: never sudo (no password available); prefer safe non-destructive commands; quote paths with spaces; "
+    "the home is " + os.path.expanduser("~") + "; look before you change things; if a command fails, read the error and fix it. "
+    "If the goal needs only one command, give it and set done true. If it is just a question, leave command empty. "
+    "This machine is Linux with bash: never use Windows paths or tell the owner to click anything in a GUI. "
+    "If a previous step already succeeded (rc=0 and the result shows the goal is met), do NOT repeat it: "
+    "return an empty command with done true. "
+    "Never use Chinese, Japanese or Korean characters. Never invent command output."
+)
+
+
+def _run_shell(cmd, timeout=240):
+    try:
+        p2 = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=timeout)
+        out = (p2.stdout or "").strip() or (p2.stderr or "").strip()
+        return p2.returncode, out
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+
+
+Q_WORDS = re.compile("ايه|إيه|ليه|ازاي|إزاي|كام|مين|امتى|إمتى|فين|هل |يعني ايه|معنى|اشرح|فسر|ايه الفرق|قولي|احكي|كلمني|عرفني|نصحني|رايك")
+ACT_WORDS = re.compile("افتح|اقفل|شغل|اعمل|نظم|امسح|انقل|حط|غير|نزل|ركب|ابعت|اكتب ملف|صور|سجل|شيل|ضيف|قس|اطبع")
+
+
+def answer_once(text):
+    """One streaming model call - speak the first sentence before the rest lands."""
+    ctx = ("Current time: " + time.strftime("%A %d %B %Y, %I:%M %p") + ".\n"
+           + context_block() + "Question: " + text)
+    sys_p = ("You are RoboOS, a voice assistant on the owner's laptop. The owner speaks Egyptian Arabic. "
+             "Answer in Egyptian colloquial Arabic, in one or two short spoken sentences, directly, "
+             "with no preamble and no filler. If you are unsure, say you are not sure. "
+             "Never write Chinese, Japanese or Korean characters. "
+             "Use Arabic words; keep an English word only when it is a name or a technical term. "
+             "Write plain text only, no JSON.")
+    msgs = [{"role": "system", "content": sys_p}, {"role": "user", "content": ctx}]
+    full = ""
+    spoken = False
+    spoken_upto = 0
+    try:
+        r = requests.post(f"{OLLAMA_URL}/api/chat",
+                          json={"model": _model_for(text), "messages": msgs,
+                                "stream": True, "keep_alive": "30m",
+                                "options": {"num_predict": 80, "temperature": 0.35,
+                                            "num_ctx": 2048}},
+                          stream=True, timeout=200)
+        for line in r.iter_lines():
+            if not line:
+                continue
+            try:
+                d = json.loads(line.decode("utf-8"))
+            except Exception:
+                continue
+            piece = (d.get("message") or {}).get("content", "") or ""
+            full += piece
+            if not spoken:
+                cut = 0
+                m_sent = re.search(r"[.!?؟]\s", full)
+                if m_sent and m_sent.end() >= 8:
+                    cut = m_sent.end()
+                elif len(full) >= 20:
+                    sp = full.rfind(" ")
+                    if sp >= 10:
+                        cut = sp + 1
+                if cut > 0:
+                    first = _clean(full[:cut])
+                    if first:
+                        _dbg("stream speak first: %r" % first[:60])
+                        speak(first)
+                        spoken = True
+                        spoken_upto = cut
+            if d.get("done"):
+                break
+    except Exception as e:
+        _dbg("answer_once failed: %r" % (e,))
+        if not full:
+            return "الموديل المحلي مش بيرد دلوقتي."
+    out = _clean(full) or "مش عارف."
+    if spoken:
+        rest = _clean(full[spoken_upto:])
+        if rest:
+            speak(rest)
+        _ALREADY_SPOKEN[0] = True
+    return out
+
+
+def _llm_raw(prompt, system=None, model=None, timeout=300, max_tokens=900):
+    msgs = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    msgs.append({"role": "user", "content": prompt})
+    res = requests.post(
+        f"{OLLAMA_URL}/api/chat",
+        json={"model": model or LLM_MODEL, "messages": msgs, "stream": False,
+              "keep_alive": "30m",
+              "options": {"num_predict": max_tokens, "temperature": 0.2, "num_thread": 12, "num_ctx": 4096}},
+        timeout=timeout,
+    ).json()
+    return ((res.get("message") or {}).get("content", "") or "").strip()
+
+
+TASK_FILE = os.path.join(STATE_DIR, "tasks.json")
+
+
+def _load_tasks():
+    try:
+        with open(TASK_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def _save_tasks(tasks):
+    tmp = TASK_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(tasks, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, TASK_FILE)
+
+
+def split_tasks(text):
+    out = []
+    for line in str(text or "").splitlines():
+        line = re.sub(r"^\s*(?:\d+[.)-]|[-*\u2022])\s*", "", line.strip())
+        if not line:
+            continue
+        for part in re.split(r"[\u060c\u061b]|\s+ثم\s+", line):
+            part = part.strip(" .:\u060c-")
+            if len(part) >= 8:
+                out.append(part)
+    return out or ([text.strip()] if str(text).strip() else [])
+
+
+def add_task(text):
+    items = split_tasks(text)
+    if not items:
+        return "مفيش مهمة أضيفها."
+    tasks = _load_tasks()
+    for it in items:
+        tid = "t" + time.strftime("%H%M%S") + str(len(tasks))
+        tasks.append({"id": tid, "text": it, "status": "pending",
+                      "created": time.strftime("%Y-%m-%d %H:%M"), "result": ""})
+        _dbg("task added: %s %r" % (tid, it[:60]))
+        _conlog("TASK", it)
+    _save_tasks(tasks)
+    pending = sum(1 for t in tasks if t["status"] == "pending")
+    if len(items) == 1:
+        return "ضفت المهمة. عندك " + str(pending) + " في الطابور."
+    return "ضفت " + str(len(items)) + " مهام. عندك " + str(pending) + " في الطابور."
+
+
+
+def list_tasks():
+    tasks = _load_tasks()
+    pending = [t for t in tasks if t["status"] == "pending"]
+    running = [t for t in tasks if t["status"] == "running"]
+    done = [t for t in tasks if t["status"] == "done"]
+    if not tasks:
+        return "مفيش مهام."
+    msg = "عندك " + str(len(pending)) + " مستنية"
+    if running:
+        msg += "، وواحدة شغالة دلوقتي: " + running[0]["text"][:40]
+    msg += ". خلصت " + str(len(done)) + "."
+    return msg
+
+
+UI_STATE = os.path.join(STATE_DIR, "ui-state.json")
+MODES = ("auto", "search", "search_browser", "search_answer", "tasks", "chat")
+
+
+def _ui_state():
+    try:
+        with open(UI_STATE) as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def _ui_set(**kw):
+    st = _ui_state()
+    st.update(kw)
+    try:
+        os.makedirs(os.path.dirname(UI_STATE), exist_ok=True)
+        with open(UI_STATE, "w") as f:
+            json.dump(st, f)
+    except Exception:
+        pass
+    return st
+
+
+def get_mode():
+    m = str(_ui_state().get("mode") or "auto").strip()
+    return m if m in MODES else "auto"
+
+
+def set_mode(m):
+    m = str(m or "auto").strip()
+    return _ui_set(mode=(m if m in MODES else "auto"))["mode"]
+
+
+def get_model_pick():
+    return str(_ui_state().get("model") or "auto").strip()
+
+
+def set_model_pick(name):
+    return _ui_set(model=str(name or "auto").strip())["model"]
+
+
+def _model_for(text, model=None):
+    pick = get_model_pick()
+    if pick and pick != "auto":
+        return pick
+    return model or pick_model(text) or LLM_MODEL
+
+
+def file_to_text(path):
+    """Plain text out of a pdf / docx / xlsx / pptx / text file."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        try:
+            out = subprocess.run(["pdftotext", "-layout", path, "-"],
+                                 capture_output=True, text=True, timeout=90)
+            return (out.stdout or "").strip()
+        except Exception as e:
+            _dbg("pdftotext failed: %r" % (e,))
+            return ""
+    if ext in (".docx", ".xlsx", ".pptx"):
+        try:
+            import zipfile
+            with zipfile.ZipFile(path) as z:
+                if ext == ".docx":
+                    xml = z.read("word/document.xml").decode("utf-8", "ignore")
+                elif ext == ".xlsx":
+                    xml = z.read("xl/sharedStrings.xml").decode("utf-8", "ignore")
+                else:
+                    xml = " ".join(z.read(n).decode("utf-8", "ignore")
+                                   for n in z.namelist() if n.startswith("ppt/slides/slide"))
+            txt = re.sub(r"<[^>]+>", " ", xml)
+            return re.sub(r"\s+", " ", txt).strip()
+        except Exception as e:
+            _dbg("office read failed: %r" % (e,))
+            return ""
+    if ext in (".txt", ".md", ".csv", ".json", ".py", ".js", ".html", ".log"):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                return f.read()[:200000]
+        except Exception:
+            return ""
+    return ""
+
+
+def answer_about_file(path, question=""):
+    """Understand a file he handed over and answer about it."""
+    ext = os.path.splitext(path)[1].lower()
+    q = (question or "").strip() or "لخص الملف ده في كام سطر وقولي أهم حاجة فيه"
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        try:
+            import base64
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+            prompt = ("دي صورة صاحبك باعتهالك. طلبه: " + q +
+                      "\nجاوب بالمصري في سطرين، واذكر اللي شايفه بس.")
+            r = requests.post(
+                f"{OLLAMA_URL}/api/generate",
+                json={"model": VLM_MODEL, "prompt": prompt, "stream": False, "images": [b64],
+                      "keep_alive": "10m",
+                      "options": {"num_predict": 130, "temperature": 0.2, "num_ctx": 2048}},
+                timeout=600).json()
+            return _clean(str(r.get("response", ""))) or "مش واضحلي حاجة في الصورة."
+        except Exception as e:
+            _dbg("image answer failed: %r" % (e,))
+            return "مش قادر أشوف الصورة دلوقتي."
+    text = file_to_text(path)
+    if not text:
+        return "مش قادر أقرا الملف ده."
+    try:
+        out = _llm_raw("ده محتوى ملف اسمه " + os.path.basename(path) + ":\n\n" + text[:12000] +
+                       "\n\nالسؤال: " + q,
+                       system=("You are an Egyptian Arabic assistant. Answer in Egyptian colloquial Arabic "
+                               "in a few short sentences, using only the file content above. "
+                               "If the answer is not in the file, say it is not there. "
+                               "Never write Chinese characters."),
+                       timeout=240, max_tokens=400)
+        return _clean(out) or "مش لاقي حاجة في الملف."
+    except Exception as e:
+        _dbg("file answer failed: %r" % (e,))
+        return "الموديل مش بيرد دلوقتي."
+
+
+REM_FILE = os.path.join(STATE_DIR, "reminders.json")
+_SESSION_ENV = None
+
+
+def _session_env():
+    global _SESSION_ENV
+    if _SESSION_ENV is None:
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":1")
+        env.setdefault("XAUTHORITY", "/run/user/1000/gdm/Xauthority")
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+        _SESSION_ENV = env
+    return _SESSION_ENV
+
+
+def notify(text, speak_it=True):
+    """RoboOS starts the conversation: window line, desktop popup, spoken aloud."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    try:
+        _conlog("SAY", text)
+    except Exception:
+        pass
+    try:
+        subprocess.Popen(["notify-send", "-a", "RoboOS", "-t", "12000", "روبوس", text],
+                         env=_session_env(), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except Exception as e:
+        _dbg("notify-send failed: %r" % (e,))
+    if speak_it:
+        try:
+            speak(text)
+        except Exception:
+            pass
+    return text
+
+
+def _load_reminders():
+    try:
+        with open(REM_FILE) as f:
+            return json.load(f) or []
+    except Exception:
+        return []
+
+
+def _save_reminders(items):
+    try:
+        with open(REM_FILE, "w") as f:
+            json.dump(items, f)
+    except Exception:
+        pass
+
+
+def add_reminder(at_ts, text):
+    items = _load_reminders()
+    items.append({"at": float(at_ts), "text": str(text)})
+    _save_reminders(items)
+    return items
+
+
+def _ar_digits(s):
+    return str(s or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+
+
+def try_reminder(text):
+    t = _ar_digits(text)
+    if not re.search("فكرني|فكرنى|ذكرني|نبهني", t):
+        return None
+    m = re.search(r"بعد\s*(نص|نصف)?\s*([0-9]+)?\s*(دقائق|دقايق|دقيقة|دقيق|ساعات|ساعة|ساعه|ساع)", t)
+    if not m:
+        return None
+    half, num, unit = m.group(1), m.group(2), m.group(3)
+    n = 0.5 if half else (float(num) if num else 1.0)
+    secs = n * 60 if unit.startswith("دق") else n * 3600
+    what = t[m.end():].strip(" .،:!") or "افتكر اللي قلتلك عليه"
+    add_reminder(time.time() + secs, what)
+    if secs < 3600:
+        when = "%d دقيقة" % int(round(secs / 60))
+    else:
+        when = "%g ساعة" % round(secs / 3600, 1)
+    return "تمام، هفكرك بعد " + when
+
+
+def check_reminders():
+    items = _load_reminders()
+    if not items:
+        return 0
+    now = time.time()
+    due = [r for r in items if float(r.get("at", 0)) <= now]
+    if not due:
+        return 0
+    _save_reminders([r for r in items if float(r.get("at", 0)) > now])
+    for r in due:
+        notify(r.get("text") or "افتكر")
+    return len(due)
+
+
+MEM_FILE = os.path.join(STATE_DIR, "memory.md")
+HIST_FILE = os.path.join(STATE_DIR, "history.log")
+
+
+def remember(fact):
+    fact = (fact or "").strip(" .:،")
+    if not fact:
+        return "مفيش حاجة أفتكرها."
+    with open(MEM_FILE, "a") as f:
+        f.write("- " + fact + "  (" + time.strftime("%Y-%m-%d") + ")\n")
+    _dbg("remembered: %r" % fact[:80])
+    return "حفظتها."
+
+
+def memory_text(limit=1500):
+    try:
+        with open(MEM_FILE) as f:
+            raw = f.read()
+    except OSError:
+        return ""
+    keep = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "اكتب تحت السطر" in s or "بيتقرا على طول" in s:
+            continue
+        keep.append(s)
+    return "\n".join(keep).strip()[-limit:]
+
+
+CONSOLE_LOG = "/tmp/jarvis-console.log"
+
+
+def _conlog(kind, text):
+    try:
+        line = str(text or "").replace("\n", " ").strip()
+        if not line:
+            return
+        with open(CONSOLE_LOG, "a") as f:
+            f.write(kind + "\t" + time.strftime("%H:%M") + "\t" + line + "\n")
+    except Exception:
+        pass
+
+
+def log_exchange(user, bot):
+    _conlog("HEARD", user)
+    _conlog("SAY", bot)
+    try:
+        with open(HIST_FILE, "a") as f:
+            f.write("%s\n  المستخدم: %s\n  روبوس: %s\n" % (time.strftime("%Y-%m-%d %H:%M"),
+                                                          (user or "")[:300], (bot or "")[:300]))
+    except OSError:
+        pass
+
+
+def recent_history(lines=4):
+    try:
+        with open(HIST_FILE) as f:
+            data = f.read().strip().split("\n")
+        return "\n".join(data[-lines:])
+    except OSError:
+        return ""
+
+
+def context_block():
+    parts = []
+    mem = memory_text(400)
+    if mem:
+        parts.append("حاجات متعلمة عن صاحبك:\n" + mem)
+    hist = recent_history()
+    if hist:
+        parts.append("آخر الكلام بينكم:\n" + hist)
+    return ("\n\n".join(parts) + "\n\n") if parts else ""
+
+
+WEB_TRIG = re.compile("ابحث|دور على|دور لي|هات لي|عايز اعرف عن|سعر |كام سعر|نتيجة مباراة|اخر اخبار")
+
+
+def web_answer(text):
+    """Search the web and answer from the snippets."""
+    q = re.sub("^(?:يا )?(?:روبوس|روبو|انت)?\\s*", "", text)
+    q = re.sub("^(?:ابحث|دور|ابحث لي|دور على|دور لي|هات لي|عايز اعرف عن)\\s*", "", q).strip(" .:؟")
+    q = clean_query(q)
+    if not q:
+        q = text
+    try:
+        from ddgs import DDGS
+        res = list(DDGS().text(q, max_results=6) or [])
+    except Exception as e:
+        _dbg("web search failed: %r" % (e,))
+        return "مش قادر أدور في النت دلوقتي."
+    if not res:
+        return "مالقيتش حاجة عن كده."
+    ctx = "\n".join("- " + str(r.get("title", "")) + ": " + str(r.get("body", "")) for r in res)
+    sys_p = ("انت روبوس. جاوب على سؤال صاحبك في جملة واحدة قصيرة بالمصري، من نتايج البحث اللي تحت. "
+             "لو النتايج مش فيها الإجابة قول مش لاقي إجابة واضحة. Answer ONLY in JSON with key say.")
+    try:
+        d = _llm_json("سؤال: " + text + "\n\nنتايج البحث:\n" + ctx[:3000], system=sys_p, timeout=120)
+    except Exception:
+        return str(res[0].get("body", ""))[:200] or "مالقيتش إجابة."
+    _dbg("web: %r -> %r" % (q, str(d.get("say", ""))[:80]))
+    return _clean(d.get("say", "")) or str(res[0].get("body", ""))[:200]
+
+
+def write_code(text):
+    """Generate code with the coder model, save it, and open it in the editor."""
+    sys_p = ("You are a senior engineer. Write the complete, runnable file the user asks for. "
+             "Output ONLY the file contents: no explanation, no markdown fences, no comments about yourself.")
+    try:
+        code = _llm_raw(text, system=sys_p, model=(CODE_MODEL or None), max_tokens=900)
+    except Exception as e:
+        _dbg("write_code failed: %r" % (e,))
+        return "الموديل مش بيرد دلوقتي."
+    code = re.sub(r"^```[a-zA-Z]*\n?", "", code)
+    code = re.sub(r"\n?```$", "", code).strip()
+    if len(code) < 20:
+        return "معرفتش أكتب الكود، جرب تقولي المطلوب بتفصيل أكتر."
+    low = code.lower()
+    ext = ".py"
+    if "function " in low or "const " in low or "=>" in low:
+        ext = ".js"
+    elif "#include" in low:
+        ext = ".cpp"
+    elif "<html" in low:
+        ext = ".html"
+    elif "#!/bin/bash" in low:
+        ext = ".sh"
+    name = "roboos_" + time.strftime("%H%M%S") + ext
+    outdir = os.path.expanduser("~/Work/Scripts")
+    os.makedirs(outdir, exist_ok=True)
+    path = os.path.join(outdir, name)
+    try:
+        with open(path, "w") as f:
+            f.write(code + "\n")
+    except OSError as e:
+        return "مقدرتش أكتب الملف: %s" % e
+    editor = _which_any(["code", "codium", "gedit", "gnome-text-editor", "kate"])
+    if editor:
+        subprocess.Popen([editor, path], start_new_session=True, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    _dbg("wrote code %s (%d bytes)" % (path, len(code)))
+    return "كتبت الملف وفتحته في " + os.path.basename(path)
+
+
+AGENT_SYSTEM = AGENT_SYSTEM + ("\nلو الهدف فيه أكتر من جزء، نفذ كل الأجزاء واحدة ورا التانية "
+    "ومتقولش done غير لما الكل يخلص. لو الجزء الحالي خلص وفاضل جزء، حط done=false وكمل على اللي بعده.")
+
+
+def agent_run(goal, max_steps=6, budget=200):
+    """Multi-step agent loop: plan, run, look at the result, repeat until done."""
+    hist = []
+    deadline = time.time() + budget
+    plan = []
+    try:
+        d0 = _llm_json("الهدف: " + goal + "\nقسّمه لـ 2 لـ 4 خطوات قصيرة بالعربي.",
+                       system=("قسّم الهدف لخطوات تنفيذية قصيرة. رد في مفتاح steps كقايمة نصوص، "
+                               "وكل خطوة جملة قصيرة بالمصري."),
+                       timeout=90, model=pick_model(goal))
+        raw_steps = d0.get("steps") or d0.get("say") or ""
+        if isinstance(raw_steps, str):
+            plan = [x.strip(" -•\t") for x in raw_steps.replace("؛", "\n").split("\n") if x.strip()]
+        elif isinstance(raw_steps, list):
+            plan = [str(x).strip() for x in raw_steps if str(x).strip()]
+    except Exception as e:
+        _dbg("plan failed: %r" % (e,))
+    if plan:
+        _conlog("STEP", "الخطة: " + " ← ".join(plan[:4]))
+        if _steps_visible():
+            speak("هعمل " + str(len(plan[:4])) + " خطوات.")
+    for step in range(max_steps):
+        if time.time() > deadline:
+            break
+        ctx = "Current time: " + time.strftime("%A %d %B %Y, %I:%M %p") + ".\n"
+        ctx += context_block()
+        ctx += "Goal: " + goal + "\n"
+        ctx += ("Steps so far:\n" + "\n".join(hist)) if hist else "No steps taken yet."
+        try:
+            d = _llm_json(ctx, system=AGENT_SYSTEM, timeout=200, model=pick_model(goal))
+        except Exception as e:
+            _dbg("agent llm failed: %r" % (e,))
+            return "الموديل المحلي مش بيرد دلوقتي."
+        cmd = _clean(d.get("command", ""))
+        say = _clean(d.get("say", ""))
+        done = bool(d.get("done"))
+        if not cmd:
+            return say or "تم."
+        if hist and cmd.strip() and cmd.strip() == str(hist[-1]).split("\n")[0].lstrip("$ ").strip():
+            _conlog("STEP", "نفس الأمر اتكرر، فوقفت.")
+            break
+        if _denied(cmd):
+            hist.append("$ " + cmd + "\nREFUSED: unsafe")
+            _conlog("STEP", "رفضت: " + cmd[:80])
+            continue
+        if RISKY.search(cmd):
+            if BACKGROUND:
+                hist.append("$ " + cmd + "\nSKIPPED: needs his confirmation, running in background")
+                continue
+            speak((say or "هعدل حاجة على الجهاز") + ". أأكد؟")
+            time.sleep(0.3)
+            audio = _record_utterance(max_chunks=50)
+            heard = (transcribe_fast(audio) or "").lower() if audio is not None else ""
+            if re.search("لأ|مش عايز|الغ|cancel", heard) or not heard:
+                return "لغيت الأمر."
+        if say:
+            _conlog("STEP", "الخطوة %d: %s" % (step + 1, say))
+        _conlog("STEP", cmd)
+        rc, out = _run_shell(cmd)
+        _dbg("agent step %d cmd=%r rc=%s out=%r" % (step, cmd, rc, out[:180]))
+        _conlog("STEP", "rc=" + str(rc) + " " + (out or "")[:160])
+        hist.append("$ " + cmd + "\n(rc=" + str(rc) + ") " + out[:600])
+        if done:
+            if not out:
+                return say or "تم."
+            if len(out) <= 300:
+                return (say + " " if say else "") + out
+            try:
+                d2 = _llm_json("النتيجة:\n" + out[:2000],
+                               system="لخص النتيجة في جملة واحدة قصيرة بالعربي في مفتاح say فقط.",
+                               timeout=90)
+                return _clean(d2.get("say", "")) or out[:250]
+            except Exception:
+                return out[:250]
+    try:
+        d3 = _llm_json("Goal: " + goal + "\nSteps:\n" + "\n".join(hist),
+                       system=("لخص بالعربي في مفتاحين: done فيه اللي خلص فعلاً، "
+                               "left فيه اللي لسه محتاج شغل (أو فاضي لو خلص كله). جمل قصيرة."),
+                       timeout=90)
+        def _flat(v):
+            if isinstance(v, list):
+                return "، ".join(str(x).strip() for x in v if str(x).strip())
+            return _clean(v)
+        done_txt = _flat(d3.get("done", ""))
+        left_txt = _flat(d3.get("left", ""))
+        if done_txt:
+            _conlog("STEP", "خلصت: " + done_txt)
+        if left_txt:
+            _conlog("STEP", "فاضل: " + left_txt)
+        return (done_txt or "خلصت اللي قدرت عليه.") + ((" فاضل: " + left_txt) if left_txt else "")
+    except Exception:
+        return "خلصت اللي قدرت عليه."
+
+
+RISKY = re.compile("\\brm\\b|\\bmv\\b|\\bdd\\b|\\bkill|\\bsudo\\b|chmod|chown|mkfs|truncate|>|\\bgit\\s+push|\\bapt\\b|\\bpip\\b|\\bshutdown\\b|\\breboot\\b")
+
+
+def power_action(text):
+    """Full-control mode: the model writes a shell command and it runs on this machine."""
+    context = (context_block() +
+               f"Current local time: {time.strftime('%A %d %B %Y, %I:%M %p')}. "
+               f"Home directory: {os.path.expanduser('~')}. Desktop: {_desktop_name()}.")
+    try:
+        mem = memory_text(900)
+        _sys = POWER_SYSTEM + (("\n\nNotes you already know about your owner:\n" + mem) if mem else "")
+        data = _llm_json(f"Context: {context}\nUser says: {text}", system=_sys)
+    except Exception:
+        return "مش قادر أوصل للموديل المحلي."
+    cmd = _clean(data.get("cmd", ""))
+    say = _clean(data.get("say", ""))
+    reply = _clean(data.get("reply", ""))
+    if not cmd:
+        return reply or say or "تمام."
+    if _denied(cmd):
+        return "الأمر ده خطر، رفضته."
+    if CONFIRM and RISKY.search(cmd):
+        speak((say or "هعدل حاجة على الجهاز") + ". أأكد؟")
+        time.sleep(0.3)
+        audio = _record_utterance(max_chunks=50)
+        heard = (transcribe_fast(audio) or "").lower() if audio is not None else ""
+        _dbg("confirm heard=%r cmd=%r" % (heard, cmd))
+        if re.search("لأ|مش عايز|الغ|cancel", heard) or not heard:
+            return "لغيت الأمر."
+    try:
+        proc = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=240)
+    except subprocess.TimeoutExpired:
+        return "الأمر خد وقت طويل ووقف."
+    _dbg("ran cmd=%r rc=%d out=%r" % (cmd, proc.returncode, (proc.stdout or proc.stderr or "")[:200]))
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0 and not out:
+        out = err
+    if not out:
+        return reply or "تم."
+    if len(out) > 300:
+        try:
+            s2 = _llm_json("لخص النتيجة دي في جملة واحدة قصيرة بالعربي:\n" + out[:2000],
+                           timeout=90, system="أنت تلخص نتائج أوامر للمستخدم بالعربي في جملة واحدة قصيرة فقط.")
+            s2 = _clean(s2.get("reply", "") or s2.get("say", ""))
+        except Exception:
+            s2 = ""
+        out = s2 or out[:200]
+    return (reply + " " if reply else "") + out[:300]
+
+
+BROWSERS = ["brave-browser", "brave", "google-chrome-stable", "google-chrome",
+            "chromium", "chromium-browser", "firefox"]
+SITES = {"يوتيوب": "youtube", "youtube": "youtube", "جوجل": "google", "google": "google",
+         "جيت هاب": "github", "github": "github", "فيسبوك": "facebook", "facebook": "facebook",
+         "امازون": "amazon", "amazon": "amazon"}
+OPEN_VERB = re.compile("خش|ادخل|روح|افتح|شغل|يلا|open|launch|go to")
+SEARCH_VERB = re.compile("ابحث|دور|search|look up")
+
+
+def _browser_bin():
+    for b in BROWSERS:
+        w = shutil.which(b)
+        if w:
+            return w
+    return None
+
+
+def _open_url(url):
+    b = _browser_bin()
+    try:
+        if b:
+            subprocess.Popen([b, url], start_new_session=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            return True
+        x = shutil.which("xdg-open")
+        if x:
+            subprocess.Popen([x, url], start_new_session=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+QSTOP = {"و", "ثم", "دور", "ابحث", "بحث", "عن", "على", "علي", "في", "من", "لي", "ليا",
+         "لنا", "عندهم", "عندها", "عندك", "اللي", "ده", "دي", "كده",
+         "واعرضهولي", "اعرضهولي", "اعرضهالي", "اعرضها", "اعرضه", "اعرض", "وريني",
+         "وقولي", "قولي", "قوللي", "خليني", "اشوف", "شوف", "هات", "جيب", "عايز", "محتاج",
+         "ليه", "كام", "ايه"}
+
+
+def clean_query(q):
+    """Turn a spoken sentence into a search phrase."""
+    toks = []
+    for t in (q or "").split():
+        t = t.strip(" .:؟!،")
+        if not t:
+            continue
+        if t in QSTOP:
+            continue
+        if t.startswith("و") and t[1:] in QSTOP:
+            continue
+        toks.append(t)
+    out = " ".join(toks).strip(" .:؟!،")
+    return out or (q or "").strip(" .:؟!،")
+
+
+URL_RE = re.compile(r"(https?://[^\s]+|(?:www\.)?[a-z0-9][a-z0-9-]{1,62}\.(?:com|net|org|io|dev|app|me|ai|co|eg|gov|edu|tv|xyz|shop|store)(?:/[^\s]*)?)", re.I)
+
+
+APP_VERB = re.compile("افتح|شغل|روح|خش|open|launch|start", re.I)
+APP_LAUNCH = [
+    ("تيليجرام|تليجرام|تلجرام|telegram", "تيليجرام",
+     [["/home/shon/Telegram/Telegram"], ["flatpak", "run", "org.telegram.desktop"], ["gtk-launch", "org.telegram.desktop"],
+      ["telegram-desktop"], ["Telegram"]]),
+    ("واتس|whatsapp", "واتس", [["gtk-launch", "whatsapp-for-linux"], ["whatsapp-for-linux"]]),
+    ("كود|فيزوال|vscode|vs code", "فيزوال ستوديو كود", [["code"], ["codium"]]),
+    ("ترمنال|تيرمنال|terminal", "الترمنال", [["gnome-terminal"], ["kgx"], ["konsole"]]),
+    ("ملفات|فايلز|files", "الملفات", [["nautilus"]]),
+    ("حاسبة|آلة حاسبة|calculator", "الحاسبة", [["gnome-calculator"]]),
+    ("سبوتيفاي|spotify", "سبوتيفاي", [["spotify"]]),
+]
+
+
+WALL_TRIG = re.compile("خلفية|خلفيه|wallpaper", re.I)
+FILE_RE = re.compile("(/[^\s]+\.(?:jpg|jpeg|png|webp|pdf|mp4|docx?|xlsx?|txt|md))", re.I)
+
+
+def last_photo():
+    pics = os.path.expanduser("~/Pictures")
+    try:
+        fs = [os.path.join(pics, f) for f in os.listdir(pics) if f.lower().endswith(".jpg")]
+        fs.sort(key=os.path.getmtime)
+        return fs[-1] if fs else None
+    except OSError:
+        return None
+
+
+def file_action(text):
+    """Open a file by path, or set the wallpaper."""
+    t = (text or "").strip()
+    m = FILE_RE.search(t)
+    path = m.group(1) if m else None
+    if WALL_TRIG.search(t):
+        p = path if (path and os.path.exists(path)) else last_photo()
+        if not p:
+            return "مفيش صورة أعملها خلفية."
+        uri = "'file://" + p + "'"
+        ok = _gset("org.gnome.desktop.background", "picture-uri", uri)
+        _gset("org.gnome.desktop.background", "picture-uri-dark", uri)
+        return "خليت الصورة خلفية." if ok else "مش قادر أغير الخلفية."
+    if path:
+        if not os.path.exists(path):
+            return "مش لاقي الملف ده: " + path
+        try:
+            subprocess.Popen(["xdg-open", path], env=_session_env(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            return "فتحت الملف."
+        except Exception as e:
+            _dbg("open file failed: %r" % (e,))
+            return "مش قادر أفتح الملف."
+    if re.search("افتح الصورة|الصورة اللي صورت|اخر صورة|آخر صورة", t):
+        p = last_photo()
+        if p:
+            try:
+                subprocess.Popen(["xdg-open", p], env=_session_env(),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                return "فتحت آخر صورة صورت."
+            except Exception:
+                pass
+    return None
+
+
+def profile_text():
+    """Only the profile part of memory.md, before any session blocks."""
+    p = os.path.expanduser("~/.local/share/jarvis/memory.md")
+    try:
+        with open(p, encoding="utf-8") as f:
+            txt = f.read()
+    except OSError:
+        return ""
+    return txt.split("### من جلسة")[0].strip()[:1500]
+
+
+def about_me(text):
+    """Answer questions about what RoboOS knows about him."""
+    t = (text or "").strip()
+    if not re.search("تعرف ايه عني|تعرف إيه عني|معلومات عني|فاكر عني|مين انا|مين أنا|بتعرف عني", t, re.I):
+        return None
+    prof = profile_text()
+    if not prof:
+        return "لسه معنديش معلومات عنك."
+    sys_p = ("ده ملف معلومات صاحبك. لخص أهم 4 حاجات عنه في 4 سطور قصيرة بالمصري، "
+             "من غير مقدمات ومن غير أي كلام من عندك. Answer ONLY in JSON with key say.")
+    try:
+        d = _llm_json(prof, system=sys_p, timeout=120)
+        out = _clean(str(d.get("say", "")))
+        if out:
+            return out
+    except Exception as e:
+        _dbg("about_me failed: %r" % (e,))
+    return prof[:400]
+
+
+def play_media(text):
+    """Play a song or video by searching YouTube instead of inventing a URL."""
+    t = (text or "").strip()
+    if not re.search("شغل|play", t, re.I):
+        return None
+    if not re.search("اغنية|أغنية|اغنيه|فيديو|فيديوه|موسيقى|موسيقي|song|video|يوتيوب|youtube", t, re.I):
+        return None
+    if URL_RE.search(t):
+        return None
+    from urllib.parse import quote_plus
+    q = re.sub("(?:افتح|براف|بريف|brave|شغل|play|على|في|من|يوتيوب|youtube|اغنية|أغنية|اغنيه|"
+               "فيديو|فيديوه|وريني|هات|جيب|لي|ليا)", " ", t, flags=re.I)
+    q = clean_query(q)
+    if not q:
+        return None
+    url = "https://www.youtube.com/results?search_query=" + quote_plus(q)
+    if not _open_url(url):
+        return "مفيش متصفح متسطب."
+    return "فتحت يوتيوب وبيدور على: " + q
+
+
+def screenshot(text):
+    """Grab the screen and save it as a jpg."""
+    t = (text or "").strip()
+    if not re.search("سكرين|screenshot|صورة للشاشة|صورة الشاشة|صور الشاشة", t, re.I):
+        return None
+    pics = os.path.expanduser("~/Pictures")
+    try:
+        os.makedirs(pics, exist_ok=True)
+    except OSError:
+        pics = "/tmp"
+    out = os.path.join(pics, "screen-" + time.strftime("%Y%m%d-%H%M%S") + ".jpg")
+    rc, _, _ = _sh(["ffmpeg", "-y", "-f", "x11grab", "-i", ":1", "-frames:v", "1", out], timeout=30)
+    if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 3000:
+        return "الصورة اتحفظت في " + out
+    return "مش قادر آخد سكرين شوت دلوقتي."
+
+
+def bell_sound(text):
+    """Play a short bell / ring."""
+    t = (text or "").strip()
+    if not re.search("جرس|رن|رنة|نغمة|beep|ring|bell", t, re.I):
+        return None
+    if not re.search("اعمل|شغل|دق|play|sound|صوت", t, re.I):
+        return None
+    for f in ("/usr/share/sounds/freedesktop/stereo/bell.oga",
+              "/usr/share/sounds/freedesktop/stereo/complete.oga"):
+        if os.path.exists(f) and shutil.which("paplay"):
+            if _sh(["paplay", f], timeout=15)[0] == 0:
+                return "دقيت الجرس."
+    return "مفيش صوت جرس متسطب."
+
+
+def whatsapp_web(text):
+    """Open WhatsApp Web, search a chat by name and optionally send a message."""
+    t = (text or "").strip()
+    if not re.search("واتس|whatsapp", t, re.I):
+        return None
+    app = shutil.which("whatsapp-linux-app") or shutil.which("whatsapp-for-linux")
+    if app:
+        try:
+            subprocess.Popen([app], env=_session_env(), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except Exception as e:
+            _dbg("wa app launch failed: %r" % (e,))
+        time.sleep(7)
+    else:
+        if not ensure_browser():
+            return "المتصفح مش راضي يفتح."
+        env = dict(os.environ)
+        env["ROBOOS_CDP_PORT"] = str(CDP_PORT)
+        try:
+            subprocess.run([BROWSE_BIN, "open", "https://web.whatsapp.com"], env=env,
+                           timeout=90, capture_output=True, text=True)
+        except Exception as e:
+            _dbg("wa open failed: %r" % (e,))
+        time.sleep(6)
+    m = re.search("(?:شات|محادثة|chat)[ ]+(.+)", t)
+    who, msg = "", ""
+    if m:
+        rest = m.group(1)
+        parts = re.split("و?ابعتها|و?ابعتله|و?ابعت|و?اكتب|و?وقله|و?وقلها", rest, 1)
+        who = parts[0].strip().strip("'\"")
+        if len(parts) > 1:
+            msg = re.sub("^رسالة[ ]*", "", parts[1].strip().strip("'\"")).strip()
+    if not who:
+        return "فتحت واتساب ويب."
+    try:
+        with open("/tmp/roboos-who.txt", "w") as f:
+            f.write(who)
+        with open("/tmp/roboos-msg.txt", "w") as f:
+            f.write(msg)
+    except OSError:
+        pass
+    script = ("sleep 2; xdotool search --name WhatsApp | head -1 | xargs -r xdotool windowactivate --sync; "
+              "sleep 1; xdotool key --clearmodifiers ctrl+f; sleep 1; "
+              "xclip -selection clipboard < /tmp/roboos-who.txt; sleep 0.4; "
+              "xdotool key --clearmodifiers ctrl+v; sleep 2.5; xdotool key Return; sleep 2")
+    if msg:
+        script += ("; xclip -selection clipboard < /tmp/roboos-msg.txt; sleep 0.4; "
+                   "xdotool key --clearmodifiers ctrl+v; sleep 1; xdotool key Return; sleep 1")
+    subprocess.Popen(["bash", "-c", script], env=_session_env(),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    if msg:
+        time.sleep(12)
+        title = ""
+        try:
+            title = subprocess.run(["xdotool", "getactivewindow", "getwindowname"],
+                                   capture_output=True, text=True, timeout=10,
+                                   env=_session_env()).stdout.strip()
+        except Exception:
+            pass
+        if who.split()[0].lower() in title.lower():
+            return "بعتت على واتساب لـ " + who + ": " + msg
+        return "فتحت واتساب ودورت على " + who + " بس مش متأكد إن الرسالة اتبعتت. اتأكد بنفسك."
+    return "فتحت واتساب وبيدور على " + who
+
+
+def open_app(text):
+    """Launch a desktop app by name, and search a chat inside Telegram if asked."""
+    t = (text or "").strip()
+    if not APP_VERB.search(t):
+        return None
+    low = t.lower()
+    if re.search("انستجرام|انستقرام|instagram", low):
+        if ensure_browser():
+            try:
+                env = dict(os.environ)
+                env["ROBOOS_CDP_PORT"] = str(CDP_PORT)
+                subprocess.run([BROWSE_BIN, "open",
+                                "https://www.instagram.com/direct/inbox/"],
+                               env=env, timeout=90)
+                return "فتحت انستجرام على الرسايل."
+            except Exception as e:
+                _dbg("insta open failed: %r" % (e,))
+        return "مش قادر أفتح انستجرام."
+    for pat, label, cmds in APP_LAUNCH:
+        if not re.search(pat, low):
+            continue
+        for c in cmds:
+            if c[0] not in ("flatpak",) and not shutil.which(c[0]):
+                continue
+            try:
+                subprocess.Popen(c, env=_session_env(), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except Exception as e:
+                _dbg("app launch %r failed: %r" % (c, e))
+                continue
+            _dbg("app launch ok: %r" % (c,))
+            m = re.search("(?:شات|محادثة|chat)[ ]+(.+)", t)
+            if m and "telegram" in pat:
+                rest = m.group(1)
+                parts = re.split("و?ابعتها|و?ابعتله|و?ابعت|و?بعتها|و?اقوله|و?قوله|و?اكتب|و?قل", rest, 1)
+                who = parts[0].strip().strip("'\"")
+                msg = ""
+                if len(parts) > 1:
+                    msg = parts[1].strip().strip("'\"")
+                    msg = re.sub("^رسالة[ ]*", "", msg).strip().strip("'\"")
+                try:
+                    with open("/tmp/roboos-who.txt", "w") as _f:
+                        _f.write(who)
+                    with open("/tmp/roboos-msg.txt", "w") as _f:
+                        _f.write(msg or "")
+                except OSError:
+                    pass
+                script = ("sleep 5; xdotool key --clearmodifiers ctrl+k; sleep 1.5; "
+                          "xclip -selection clipboard < /tmp/roboos-who.txt; sleep 0.5; "
+                          "xdotool key --clearmodifiers ctrl+v; sleep 2; "
+                          "xdotool key Return; sleep 3")
+                if msg:
+                    script += ("; xclip -selection clipboard < /tmp/roboos-msg.txt; sleep 0.5; "
+                               "xdotool key --clearmodifiers ctrl+v; sleep 1; xdotool key Return")
+                subprocess.Popen(["bash", "-c", script], env=_session_env(),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                if msg:
+                    time.sleep(13)
+                    title = ""
+                    try:
+                        title = subprocess.run(["xdotool", "getactivewindow",
+                                                "getwindowname"],
+                                               capture_output=True, text=True,
+                                               timeout=10, env=_session_env()).stdout.strip()
+                    except Exception as e:
+                        _dbg("verify_telegram failed: %r" % (e,))
+                    if who and who.split()[0].lower() in title.lower():
+                        return "بعتت لـ " + who + ": " + msg
+                    return ("حاولت أبعت لـ " + who + " بس مش متأكد إنها وصلت. "
+                            "افتح تيليجرام واتأكد.")
+                return "فتحت تيليجرام وبيدور على " + who
+            return "فتحت " + label
+        return "مش لاقي " + label + " متسطب."
+    return None
+
+
+def open_url(text):
+    """Open a link he named, in his own browser profile (so he stays logged in)."""
+    m = URL_RE.search(text or "")
+    if not m:
+        return None
+    url = m.group(1).rstrip(".,،)")
+    if not url.lower().startswith("http"):
+        url = "https://" + url
+    for browser in ("brave", "brave-browser", "firefox", "xdg-open"):
+        if not shutil.which(browser):
+            continue
+        try:
+            argv = [browser, url] if browser == "xdg-open" else [browser, "--new-tab", url]
+            subprocess.Popen(argv, env=_session_env(), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return "فتحتلك " + url
+        except Exception as e:
+            _dbg("open_url failed (%s): %r" % (browser, e))
+    return "مش قادر أفتح المتصفح."
+
+
+def browser_search(text):
+    """Open the browser straight on a search page. Returns a reply or None."""
+    from urllib.parse import quote_plus
+    t = (text or "").strip()
+    if not SEARCH_VERB.search(t):
+        return None
+    site = None
+    q = None
+    m = re.search("(يوتيوب|youtube|جوجل|google|github|جيت هاب|فيسبوك|facebook|امازون|amazon)"
+                  "\\s*(?:عن|على)?\\s*(.+)", t, re.I)
+    if m:
+        site = SITES.get(m.group(1).strip().lower())
+        q = m.group(2)
+    elif OPEN_VERB.search(t):
+        m2 = re.search("(?:ابحث|دور)\\s*(?:عن|على)?\\s*(.+)", t)
+        q = m2.group(1) if m2 else None
+    else:
+        return None
+    q = re.sub("^(?:في|على|عن)\\s+", "", (q or "").strip())
+    q = q.strip(" .:؟!")
+    q = clean_query(q)
+    if site is None and q.lower() in SITES:
+        site = SITES[q.lower()]
+        q = ""
+    if not q:
+        if not site:
+            return None
+        home = {"youtube": "https://www.youtube.com", "github": "https://github.com",
+                "facebook": "https://www.facebook.com", "amazon": "https://www.amazon.com",
+                "google": "https://www.google.com"}.get(site)
+        if not home or not _open_url(home):
+            return None
+        _dbg("browser open %s" % home)
+        return "فتحت " + {"youtube": "يوتيوب", "github": "جيت هاب", "facebook": "فيسبوك",
+                          "amazon": "امازون"}.get(site, "جوجل") + "."
+    if site == "youtube":
+        url = "https://www.youtube.com/results?search_query=" + quote_plus(q)
+    elif site == "github":
+        url = "https://github.com/search?q=" + quote_plus(q)
+    elif site == "facebook":
+        url = "https://www.facebook.com/search/top?q=" + quote_plus(q)
+    elif site == "amazon":
+        url = "https://www.amazon.com/s?k=" + quote_plus(q)
+    else:
+        url = "https://www.google.com/search?q=" + quote_plus(q)
+    if not _open_url(url):
+        return "مفيش متصفح متسطب."
+    _dbg("browser search %r -> %s" % (q, url))
+    where = {"youtube": "يوتيوب", "github": "جيت هاب", "facebook": "فيسبوك",
+             "amazon": "امازون"}.get(site, "جوجل")
+    return "فتحت " + where + " وبيدور عن: " + q
+
+
+SETTINGS_TRIG = re.compile("اعدادات|إعدادات|setting|وضع غامق|وضع فاتح|دارك مود|dark mode|وضع ليلي|"
+                           "لا تزعجني|الاشعارات|الإشعارات|الواي فاي|واي فاي|wifi|البلوتوث|بلوتوث|"
+                           "بلوتوث|الصوت|السطوع|الخلفية|الخلفيه|الخط|الخطوط", re.I)
+PANELS = [("واي فاي|wifi|شبكة|نت|انترنت|إنترنت", "wifi"),
+          ("بلوتوث|bluetooth", "bluetooth"),
+          ("صوت|speaker|مايك|ميكروفون|سماعة", "sound"),
+          ("خلفية|خلفيه|wallpaper|background", "background"),
+          ("شاشة|شاشه|display|دقة|دقه|resolution", "display"),
+          ("طاقة|طاقه|بطارية|بطاريه|power|battery", "power"),
+          ("اشعار|إشعار|notification", "notifications"),
+          ("ماوس|mouse|تاتش|touchpad", "mouse"),
+          ("كيبورد|keyboard|لوحة المفاتيح", "keyboard"),
+          ("تاريخ|وقت|time|date|ساعة|ساعه", "datetime"),
+          ("خصوصية|privacy", "privacy"),
+          ("مستخدم|users|حساب|account", "users"),
+          ("لغة|منطقة|region|language", "region"),
+          ("اكسس|accessibility|universal", "universal-access"),
+          ("اونلاين|online|جوجل|google", "online-accounts"),
+          ("اباوت|about|معلومات الجهاز", "info")]
+
+
+def _sh(cmd, timeout=20):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env=_session_env())
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        _dbg("_sh %r failed: %r" % (cmd, e))
+        return 1, "", str(e)
+
+
+def _gset(schema, key, value):
+    if _sh(["gsettings", "get", schema, key])[0] != 0:
+        return False
+    return _sh(["gsettings", "set", schema, key, value])[0] == 0
+
+
+def _gget(schema, key):
+    rc, out, _ = _sh(["gsettings", "get", schema, key])
+    return out if rc == 0 else ""
+
+
+def _open_panel(panel):
+    try:
+        subprocess.Popen(["gnome-control-center", panel], env=_session_env(),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception as e:
+        _dbg("open panel %s failed: %r" % (panel, e))
+        return False
+
+
+CAM_TRIG = re.compile("كاميرا|camera|صورني|خد صورة|التقط صورة|صور صورة", re.I)
+
+
+def camera_shot(text):
+    """Take a photo with the laptop camera and save it."""
+    t = (text or "").strip()
+    if not CAM_TRIG.search(t):
+        return None
+    pics = os.path.expanduser("~/Pictures")
+    try:
+        os.makedirs(pics, exist_ok=True)
+    except OSError:
+        pics = "/tmp"
+    out = os.path.join(pics, "roboos-" + time.strftime("%Y%m%d-%H%M%S") + ".jpg")
+    dev = "/dev/video0"
+    tmpd = "/tmp/roboos-cam"
+    shutil.rmtree(tmpd, ignore_errors=True)
+    os.makedirs(tmpd, exist_ok=True)
+    if not shutil.which("ffmpeg"):
+        return "no camera tool"
+    order = []
+    for i in range(6):
+        d = "/dev/video%d" % i
+        if not os.path.exists(d):
+            continue
+        try:
+            nm = open("/sys/class/video4linux/video%d/name" % i).read().strip()
+        except OSError:
+            nm = ""
+        low = nm.lower()
+        bad = ("infrared" in low) or (" ir" in low) or low.endswith(" ir") or ("metadata" in low)
+        order.append((1 if bad else 0, i, d))
+    order.sort()
+    best = (0, None)
+    for bad, i, d in order:
+        if bad:
+            continue
+        shutil.rmtree(tmpd, ignore_errors=True)
+        os.makedirs(tmpd, exist_ok=True)
+        _sh(["ffmpeg", "-y", "-f", "v4l2", "-i", d, "-r", "5", "-frames:v", "12",
+             os.path.join(tmpd, "f%02d.jpg")], timeout=30)
+        for fn in sorted(os.listdir(tmpd)):
+            p = os.path.join(tmpd, fn)
+            sz = os.path.getsize(p)
+            if sz > best[0]:
+                best = (sz, p)
+        if best[0] > 2000:
+            break
+    if best[1] and best[0] > 2000:
+        shutil.copyfile(best[1], out)
+        _dbg("camera shot %s (%d bytes)" % (out, best[0]))
+        return "الصورة اتحفظت في " + out
+    return "الكاميرا مش راضية تصور دلوقتي."
+
+
+def settings_ctl(text):
+    """Change system settings, or open the right settings panel. Returns a reply or None."""
+    t = (text or "").strip()
+    if not SETTINGS_TRIG.search(t):
+        return None
+    low = t
+    # dark / light
+    if re.search("غامق|غامء|دارك|dark", low) and not re.search("فاتح|light", low):
+        if _gset("org.gnome.desktop.interface", "color-scheme", "prefer-dark"):
+            _gset("org.gnome.desktop.interface", "gtk-theme", "Adwaita-dark")
+            return "خليت الوضع غامق."
+    if re.search("فاتح|لايت|light", low) and not re.search("غامق|dark", low):
+        if _gset("org.gnome.desktop.interface", "color-scheme", "default"):
+            _gset("org.gnome.desktop.interface", "gtk-theme", "Adwaita")
+            return "خليت الوضع فاتح."
+    # night light
+    if re.search("وضع ليلي|الوضع الليلي|night light", low):
+        on = bool(re.search("شغل|فعل|open|on", low))
+        if _gset("org.gnome.settings-daemon.plugins.color", "night-light-enabled",
+                 "true" if on else "false"):
+            return "شغلت الوضع الليلي." if on else "قفلت الوضع الليلي."
+    # do not disturb / notifications
+    if re.search("لا تزعجني|متزعجنيش|اقفل الاشعارات|اقفل الإشعارات|وقف الاشعارات|dnd", low):
+        if _gset("org.gnome.desktop.notifications", "show-banners", "false"):
+            return "قفلت الإشعارات."
+    if re.search("شغل الاشعارات|شغل الإشعارات|رجع الاشعارات", low):
+        if _gset("org.gnome.desktop.notifications", "show-banners", "true"):
+            return "شغلت الإشعارات."
+    # wifi
+    if re.search("واي فاي|wifi|wlan", low):
+        if re.search("اقفل|قفل|اطفي|off|اقطع", low):
+            rc, _, err = _sh(["nmcli", "radio", "wifi", "off"])
+            return "قفلت الواي فاي." if rc == 0 else "مش قادر أقفل الواي فاي."
+        if re.search("شغل|فعل|on|وصل", low):
+            rc, _, err = _sh(["nmcli", "radio", "wifi", "on"])
+            return "شغلت الواي فاي." if rc == 0 else "مش قادر أشغل الواي فاي."
+    # bluetooth
+    if re.search("بلوتوث|bluetooth", low):
+        if re.search("اقفل|قفل|اطفي|off", low):
+            _sh(["rfkill", "block", "bluetooth"])
+            return "قفلت البلوتوث."
+        if re.search("شغل|فعل|on", low):
+            _sh(["rfkill", "unblock", "bluetooth"])
+            return "شغلت البلوتوث."
+    # volume percent
+    m = re.search("(?:الصوت|الفويس|volume)\\s*(?:على|علي|ل|to)?\\s*(\\d{1,3})\\s*%?", low)
+    if m:
+        v = max(0, min(150, int(m.group(1))))
+        rc, _, _ = _sh(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "%d%%" % v])
+        return ("خليت الصوت %d." % v) if rc == 0 else "مش قادر أغير الصوت."
+    # brightness percent
+    m = re.search("(?:السطوع|الاضاءة|الإضاءة|brightness)\\s*(?:على|علي|ل|to)?\\s*(\\d{1,3})\\s*%?", low)
+    if m:
+        v = max(1, min(100, int(m.group(1))))
+        rc, _, _ = _sh(["brightnessctl", "set", "%d%%" % v])
+        return ("خليت السطوع %d." % v) if rc == 0 else "مش قادر أغير السطوع."
+    # text size
+    if re.search("كبر الخط|الخط اكبر|خط كبير|كبر الخطوط", low):
+        if _gset("org.gnome.desktop.interface", "text-scaling-factor", "1.25"):
+            return "كبرت الخط."
+    if re.search("صغر الخط|الخط اصغر|خط صغير|رجع الخط", low):
+        if _gset("org.gnome.desktop.interface", "text-scaling-factor", "1.0"):
+            return "رجعت الخط لحجمه."
+    # open the matching panel
+    panel = None
+    for pat, name in PANELS:
+        if re.search(pat, low):
+            panel = name
+            break
+    if panel and _open_panel(panel):
+        return "فتحتلك إعدادات " + {"wifi": "الواي فاي", "bluetooth": "البلوتوث",
+                                   "sound": "الصوت", "background": "الخلفية",
+                                   "display": "الشاشة", "power": "الطاقة",
+                                   "notifications": "الإشعارات", "mouse": "الماوس",
+                                   "keyboard": "الكيبورد", "datetime": "التاريخ والوقت",
+                                   "privacy": "الخصوصية", "users": "المستخدمين",
+                                   "region": "اللغة", "universal-access": "الوصول الشامل",
+                                   "online-accounts": "الحسابات الأونلاين",
+                                   "info": "معلومات الجهاز"}.get(panel, "") + "."
+    if re.search("اعدادات|إعدادات|setting", low) and _open_panel(""):
+        return "فتحتلك الإعدادات."
+    return None
+
+
+BROWSE_BIN = os.path.expanduser("~/.local/bin/roboos-browse")
+CDP_PORT = 9222
+BROWSER_TRIG = re.compile("دوس|اضغط|املا|املأ|الفورم|فورم|اقرا|إقرا|لخص|الصفحه|الصفحة|الصفحه|"
+                          "click|fill|submit", re.I)
+
+
+def _cdp_ok():
+    try:
+        import urllib.request
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/version" % CDP_PORT, timeout=3) as r:
+            r.read(64)
+        return True
+    except Exception:
+        return False
+
+
+def _brave_up():
+    try:
+        out = subprocess.run(["pgrep", "-f", "opt/brave.com/brave/brave"],
+                             capture_output=True, text=True, timeout=5).stdout
+        return bool(out.strip())
+    except Exception:
+        return False
+
+
+def ensure_browser():
+    """Brave with the debug port, on the owner's own profile so he stays logged in."""
+    if _cdp_ok():
+        return True
+    if _brave_up():
+        subprocess.run(["pkill", "-f", "opt/brave.com/brave/brave"], timeout=10)
+        time.sleep(4)
+        prof = os.path.expanduser("~/snap/brave/current/.config/BraveSoftware/Brave-Browser")
+        for f in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            try:
+                os.remove(os.path.join(prof, f))
+            except OSError:
+                pass
+    try:
+        subprocess.Popen(["/snap/bin/brave", "--remote-debugging-port=%d" % CDP_PORT,
+                          "--restore-last-session"],
+                         env=_session_env(), stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception as e:
+        _dbg("ensure_browser failed: %r" % (e,))
+        return False
+    for _ in range(30):
+        time.sleep(0.5)
+        if _cdp_ok():
+            return True
+    return False
+
+
+def _browse(*args, **kw):
+    env = dict(os.environ)
+    env["ROBOOS_CDP_PORT"] = str(CDP_PORT)
+    timeout = kw.get("timeout", 60)
+    try:
+        r = subprocess.run([BROWSE_BIN] + [str(a) for a in args], capture_output=True,
+                           text=True, timeout=timeout, env=env)
+    except Exception as e:
+        _dbg("browse %r failed: %r" % (args, e))
+        return ""
+    return (r.stdout or "").strip() or (r.stderr or "").strip()
+
+
+def browser_control(text):
+    """Read, click and fill inside his own browser. Returns a reply or None."""
+    t = (text or "").strip()
+    if not BROWSER_TRIG.search(t):
+        return None
+    if not ensure_browser():
+        return "المتصفح مش راضي يفتح بالتحكم."
+    m = re.search("(?:دوس|اضغط|click)\\s*(?:على|علي|on)?\\s*(.+)", t, re.I)
+    if m:
+        target = m.group(1).strip(" .:؟!،")
+        out = _browse("click", target, timeout=45)
+        _dbg("click %r -> %r" % (target[:40], out[:80]))
+        if not out or out.startswith("not found"):
+            return "مش لاقي حاجة اسمها " + target + " في الصفحة."
+        return "دوست على " + target
+    m = re.search("(?:املا|املأ|fill)\\s*(?:خانة|خانه)?\\s*(.+?)\\s*(?:بـ|بقيمة|=|\\bب)\\s*(.+)", t, re.I)
+    if m:
+        field = m.group(1).strip(" .:؟!،")
+        val = m.group(2).strip(" .:؟!،")
+        out = _browse("fill", field, val, timeout=45)
+        _dbg("fill %r -> %r" % (field[:40], out[:80]))
+        if not out or out.startswith("not found"):
+            return "مش لاقي خانة " + field + " في الصفحة."
+        return "مليت " + field
+    if re.search("(?:ابعت|سلم|submit)\\s*(?:الفورم|فورم)", t, re.I):
+        _browse("submit", timeout=45)
+        return "بعت الفورم."
+    txt = _browse("text", timeout=60)
+    if not txt:
+        return "مش قادر اقرا الصفحة."
+    sys_p = ("انت روبوس. تحت نص صفحة ويب مفتوحة عند صاحبك. جاوب طلبه في جملتين قصيرتين بالمصري "
+             "من غير مقدمة، ولو الطلب ملخص لخص أهم النقط. Answer ONLY in JSON with key say.")
+    try:
+        d = _llm_json("طلبه: " + t + "\n\nنص الصفحة:\n" + txt[:3000], system=sys_p, timeout=120)
+        out = _clean(str(d.get("say", "")))
+        if out:
+            return out
+    except Exception as e:
+        _dbg("browser_control llm failed: %r" % (e,))
+    return txt[:220]
+
+
+CLOSE_VERB = re.compile("(?:اقفل|اغلق|قفل|سكّر|سكر|اقتل|kill|close)\\s+(.+)", re.I)
+CLOSE_MAP = {
+    "بريف": "brave", "برايف": "brave", "براف": "brave", "brave": "brave",
+    "المتصفح": "brave", "فايرفوكس": "firefox", "firefox": "firefox",
+    "الترمنال": "gnome-terminal|kgx|ptyxis|konsole|alacritty|kitty|tilix",
+    "ترمنال": "gnome-terminal|kgx|ptyxis|konsole|alacritty|kitty|tilix",
+    "الملفات": "nautilus", "الملف": "nautilus", "ناوتيلوس": "nautilus",
+    "كود": "code", "في اس كود": "code", "vscode": "code", "الكود": "code",
+    "سبوتيفاي": "spotify", "spotify": "spotify", "الموسيقى": "spotify|rhythmbox|vlc",
+    "الفيديو": "vlc", "vlc": "vlc", "الاعدادات": "gnome-control-center|systemsettings",
+    "الحاسبة": "gnome-calculator|kcalc",
+}
+
+
+def close_app(text):
+    """Close a running app by Arabic/English name. Returns a reply or None."""
+    m = CLOSE_VERB.search(text or "")
+    if not m:
+        return None
+    raw = m.group(1).strip(" .:؟!")
+    raw = re.sub("^(?:ال)?", "", raw).strip()
+    if not raw or len(raw) > 30:
+        return None
+    pat = None
+    low = (text or "").lower()
+    for key, val in CLOSE_MAP.items():
+        if key in low:
+            pat = val
+            break
+    if not pat:
+        return None
+    killed = 0
+    for one in pat.split("|"):
+        try:
+            r = subprocess.run(["pkill", "-TERM", "-x", one], capture_output=True, timeout=10)
+            if r.returncode == 0:
+                killed += 1
+        except Exception:
+            pass
+    _dbg("close_app %r -> %r killed=%d" % (raw, pat, killed))
+    if killed:
+        return "قفلته."
+    return "مفيش " + raw + " مفتوح."
+
+
+ORGANIZE_RE = re.compile("(?:رتب|نظم|رتّب)\\s+(?:ال)?(ديسكتوب|سطح المكتب|الداونلودز|التنزيلات|downloads|desktop|المستندات)", re.I)
+TIDY_MAP = [
+    ("صور", {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".tiff"}),
+    ("فيديو", {".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv"}),
+    ("صوت", {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus"}),
+    ("مستندات", {".pdf", ".doc", ".docx", ".txt", ".odt", ".rtf", ".xls", ".xlsx", ".csv",
+                 ".ppt", ".pptx", ".md"}),
+    ("ارشيف", {".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2"}),
+    ("برامج", {".deb", ".appimage", ".run", ".exe", ".msi", ".snap", ".flatpak"}),
+    ("كود", {".py", ".js", ".ts", ".c", ".cpp", ".h", ".java", ".sh", ".html", ".css", ".json"}),
+]
+
+
+def tidy_folder(text):
+    """Sort a folder's loose files into type subfolders. Returns a reply or None."""
+    m = ORGANIZE_RE.search(text or "")
+    if not m:
+        return None
+    key = m.group(1).strip().lower()
+    home = os.path.expanduser("~")
+    if "download" in key or "تنزيل" in key or "داونلود" in key:
+        target = os.path.join(home, "Downloads")
+    elif "مستند" in key:
+        target = os.path.join(home, "Documents")
+    else:
+        target = os.path.join(home, "Desktop")
+    if not os.path.isdir(target):
+        return "مفيش فولدر " + target
+    moved = {}
+    skipped = 0
+    for name in os.listdir(target):
+        if name.startswith("."):
+            continue
+        full = os.path.join(target, name)
+        if not os.path.isfile(full):
+            continue
+        ext = os.path.splitext(name)[1].lower()
+        bucket = "تانية"
+        for label, exts in TIDY_MAP:
+            if ext in exts:
+                bucket = label
+                break
+        dest_dir = os.path.join(target, bucket)
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            dest = os.path.join(dest_dir, name)
+            if os.path.exists(dest):
+                skipped += 1
+                continue
+            shutil.move(full, dest)
+            moved[bucket] = moved.get(bucket, 0) + 1
+        except Exception:
+            skipped += 1
+    _dbg("tidy %r moved=%r skipped=%d" % (target, moved, skipped))
+    if not moved:
+        return "الفولدر مرتب أصلا."
+    parts = [k + " " + str(v) for k, v in moved.items()]
+    out = "رتبت " + os.path.basename(target) + ": " + "، ".join(parts)
+    if skipped:
+        out += " (سايب " + str(skipped) + " زي ما هم)"
+    return out
+
+
+SHOT_HELPER = os.path.expanduser("~/.local/bin/roboos-shot.py")
+VLM_MODEL = os.environ.get("JARVIS_VLM", "qwen2.5vl:3b")
+SCREEN_TRIG = re.compile("الشاشة|الشاشه|سكرين ?شوت|سكرين|screenshot|اللي قدامي|اللي قصادي")
+
+
+def _gui_env():
+    env = dict(os.environ)
+    try:
+        with open("/tmp/roboos-xenv") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k and v:
+                    env[k] = v
+    except OSError:
+        pass
+    return env
+
+
+def _x11_grab(out):
+    """Plain X11 capture: no permission needed on an Xorg session."""
+    env = _gui_env()
+    for tool, argv in (("scrot", ["scrot", "-o", out]),
+                       ("import", ["import", "-window", "root", out]),
+                       ("flameshot", ["flameshot", "full", "-p", out])):
+        if not shutil.which(tool):
+            continue
+        try:
+            subprocess.run(argv, capture_output=True, timeout=25, env=env)
+        except Exception:
+            continue
+        if os.path.exists(out) and os.path.getsize(out) > 20000:
+            return out
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+    return None
+
+
+def capture_screen():
+    """Grab the screen. X11 first (no permission), portal as fallback."""
+    out = "/tmp/roboos-screen.png"
+    got = _x11_grab(out)
+    if got:
+        small = "/tmp/roboos-screen-small.png"
+        try:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "quiet", "-i", got,
+                            "-vf", "scale=1024:-2", small], check=False, timeout=30)
+        except Exception:
+            pass
+        return small if os.path.exists(small) else got
+    try:
+        os.remove(out)
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/%d/bus" % os.getuid())
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    if not os.path.exists(SHOT_HELPER):
+        return None
+    try:
+        subprocess.run(["/usr/bin/python3", SHOT_HELPER, out, "90"], env=env,
+                       capture_output=True, timeout=120)
+    except Exception as e:
+        _dbg("capture_screen failed: %r" % (e,))
+        return None
+    if not os.path.exists(out) or os.path.getsize(out) < 5000:
+        return None
+    small = "/tmp/roboos-screen-small.png"
+    try:
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "quiet", "-i", out,
+                        "-vf", "scale=1024:-2", small], check=False, timeout=30)
+    except Exception:
+        pass
+    return small if os.path.exists(small) else out
+
+
+def see_screen(text):
+    """Look at the screen and answer a question about it. Returns a reply or None."""
+    if not SCREEN_TRIG.search(text or ""):
+        return None
+    path = capture_screen()
+    if not path:
+        return "محتاج إذنك عشان آخد صورة الشاشة. لو ظهرلك بوب أب وافقت عليه، جرب تاني."
+    import base64
+    try:
+        with open(path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+    except OSError:
+        return "مش قادر أقرا الصورة."
+    q = SCREEN_TRIG.sub(" ", text or "").strip(" .:؟!،")
+    if len(q) < 4:
+        q = "وصف اللي على الشاشة"
+    prompt = ("دي صورة شاشة صاحبك. طلبه: " + q +
+              "\nجاوب بالمصري في سطر واحد قصير على طول، من غير مقدمة ولا شرح ولا ترقيم، "
+              "واذكر أهم حاجة في الشاشة بس. لو مش واضح قول مش واضح.")
+    try:
+        r = requests.post(
+            f"{OLLAMA_URL}/api/generate",
+            json={"model": VLM_MODEL, "prompt": prompt, "stream": False,
+                  "images": [b64], "keep_alive": "10m",
+                  "options": {"num_predict": 80, "temperature": 0.2, "num_ctx": 2048}},
+            timeout=600,
+        ).json()
+        out = _clean(str(r.get("response", "")).strip())
+    except Exception as e:
+        _dbg("see_screen failed: %r" % (e,))
+        return "الموديل مش بيرد دلوقتي."
+    _dbg("see_screen q=%r -> %r" % (q[:60], out[:120]))
+    return out or "مش واضحلي حاجة في الشاشة."
+
+
+def execute_action(text):
+    if POWER:
+        _rem = try_reminder(text)
+        if _rem:
+            return _rem
+        _am = about_me(text)
+        if _am:
+            return _am
+        _wa = whatsapp_web(text)
+        if _wa:
+            return _wa
+        _ss = screenshot(text)
+        if _ss:
+            return _ss
+        _bl = bell_sound(text)
+        if _bl:
+            return _bl
+        _pm = play_media(text)
+        if _pm:
+            return _pm
+        _fa = file_action(text)
+        if _fa:
+            return _fa
+        _ap = open_app(text)
+        if _ap:
+            return _ap
+        if re.search("افتح|روح|خش|هات|لينك|open|go to", text, re.I):
+            _u = open_url(text)
+            if _u:
+                return _u
+        _mode = get_mode()
+        if _mode in ("search", "search_browser", "search_answer"):
+            from urllib.parse import quote_plus
+            q = re.sub(r"^(?:ابحث|دور|ابحثلي|دورلي|search)\s*(?:عن|على|في|for)?\s*", "", text).strip() or text
+            if _mode != "search_answer":
+                url = "https://www.google.com/search?q=" + quote_plus(q)
+                for _browser in ("brave", "brave-browser", "firefox", "xdg-open"):
+                    if not shutil.which(_browser):
+                        continue
+                    try:
+                        subprocess.Popen([_browser, "--new-tab", url] if _browser != "xdg-open" else [_browser, url],
+                                         env=_session_env(), stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+                        return "بفتحلك البحث عن " + q + " في المتصفح."
+                    except Exception as e:
+                        _dbg("open search failed (%s): %r" % (_browser, e))
+            try:
+                return web_answer(text) or "مش لاقي حاجة عن كده."
+            except Exception:
+                return "البحث مش شغال دلوقتي."
+        if _mode == "chat":
+            return answer_once(text)
+        if _mode == "tasks":
+            return add_task(text)
+        _s = see_screen(text)
+        if _s:
+            return _s
+    if POWER:
+        _cam = camera_shot(text)
+        if _cam:
+            return _cam
+        _st = settings_ctl(text)
+        if _st:
+            return _st
+        _bc = browser_control(text)
+        if _bc:
+            return _bc
+        _b = browser_search(text)
+        if _b:
+            return _b
+    if POWER and WEB_TRIG.search(text):
+        return web_answer(text)
+    low = text.lower().strip()
+    words = re.sub(r"[^\w\s%]", "", low).strip()
+    if re.search(r"\b(volume up|increase (the )?volume|louder)\b", low):
+        volume("+10%")
+        return "Volume up."
+    if re.search(r"\b(volume down|decrease (the )?volume|quieter)\b", low):
+        volume("-10%")
+        return "Volume down."
+    if re.search(r"\b(un)?mute\b", low):
+        volume("mute")
+        return "Toggled mute."
+    if re.search(r"\b(brightness up|increase (the )?brightness|brighter)\b", low):
+        subprocess.run(["brightnessctl", "set", "+10%"])
+        return "Brightness up."
+    if re.search(r"\b(brightness down|decrease (the )?brightness|dimmer)\b", low):
+        subprocess.run(["brightnessctl", "set", "10%-"])
+        return "Brightness down."
+    m = MEDIA_FAST.match(words)
+    if m:
+        sub, reply = MEDIA_ACTION[m.group(1)]
+        r = subprocess.run(["playerctl", sub], capture_output=True)
+        return reply if r.returncode == 0 else "Nothing is playing right now."
+    if re.search("الوقت|الساعة|الساعه|كام ساعه|كام الساعة", low):
+        return time.strftime("الساعة %-I:%M %p")
+    if re.search("التاريخ|النهاردة|تاريخ النهارده|ايه النهاردة", low):
+        return time.strftime("النهاردة %A، %-d %B %Y")
+    if re.search(r"\bwhat(?:'s| is)? the time\b|\bwhat time is it\b", low):
+        return time.strftime("It's %-I:%M %p.")
+    if re.search(r"\bwhat(?:'s| is)? (?:the |today'?s )?date\b|\bwhat day is (?:it|today)\b", low):
+        return time.strftime("It's %A, %B %-d.")
+
+    if POWER:
+        _t = tidy_folder(text)
+        if _t:
+            return _t
+    if POWER:
+        _c = close_app(text)
+        if _c:
+            return _c
+    fast = try_open_app(text)
+    if fast:
+        return fast
+    if re.search("معلوماتي|المعلومات بتاعتي|ملف المعلومات|افتح معلومات", text):
+        try:
+            subprocess.Popen(["gnome-text-editor", MEM_FILE])
+            return "فتحتلك ملف المعلومات، اكتب فيه براحتك."
+        except Exception:
+            return "مش قادر أفتح الملف."
+    if POWER:
+        m_rem = re.search("(?:افتكر|احفظ|خلي بالك|سجل) (?:ان|إن)?\\s*(.+)", text)
+        if m_rem:
+            return remember(m_rem.group(1))
+        if re.search(r"(?:فاكر|عارف|تعرف|بتعرف|عندك|معلومات)\s*(?:ايه|إيه)?\s*(?:عني|عنّي|عنا)|المعلومات اللي عندك|مين انا|مين أنا", text):
+            mem = memory_text()
+            if not mem:
+                return "لسه معرفش حاجة عنك. افتح ملف معلوماتي واكتب فيه وأنا هفتكرها."
+            facts = [x.lstrip("- ").split("  (")[0].strip(" .") for x in mem.splitlines() if x.strip()]
+            facts = [f for f in facts if len(f) > 3][:4]
+            return "اللي فاكره عنك: " + "، ".join(facts) + "."
+        if re.search("ضيف مهمة|ضيفلي مهمة|زود مهمة|اعمل مهمة", text):
+            return add_task(re.sub(".*?(?:ضيف مهمة|ضيفلي مهمة|زود مهمة|اعمل مهمة)\\s*:?", "", text).strip(" .:"))
+        if re.search("المهام|قائمة المهام|ايه المهام", text):
+            return list_tasks()
+        if CODE_WORDS.search(text) and re.search("اكتب|اعمل|سجل|انشئ|generate|write|شغال|خلي|عايز|محتاج|ابني|اعملي", text):
+            return write_code(text)
+        if Q_WORDS.search(text) and not ACT_WORDS.search(text):
+            return answer_once(text)
+        return agent_run(text)
+    context = f"Current local time: {time.strftime('%A %d %B %Y, %I:%M %p')}."
+    if WEATHER_WORDS.search(low):
+        weather = fetch_weather()
+        context += " " + (weather or "Weather data is unavailable right now.")
+
+    prompt = (
+        f"You are Jarvis, a friendly, concise voice assistant on a Linux {_desktop_name()} desktop. "
+        "Your reply is spoken aloud, so use plain sentences: no markdown, lists or emojis. "
+        "Respond strictly in JSON with keys 'cmd' and 'reply'.\n"
+        "If the user wants a desktop action, put one command in 'cmd'. Only these programs may be used: "
+        f"{', '.join(k for k in CONTROL_CMDS if k in ALLOWED_CMDS and k != 'xdg-open')}"
+        " (playerctl: play, pause, play-pause, next, previous, stop), "
+        "xdg-open (http/https URLs only)"
+        f"{', and these apps: ' + ', '.join(APPS) if APPS else ''}. "
+        "No pipes, redirects, sudo or chaining.\n"
+        "Otherwise (questions, chat, weather, facts) set 'cmd' to an empty string and answer in 'reply' "
+        "in under 40 words. Use the context below for time and weather; never invent weather. "
+        "If you don't know something, say so briefly.\n"
+        f"Examples: 'set volume to 50%' -> {{\"cmd\": \"{_volume_example()}\", "
+        "\"reply\": \"Volume set to 50 percent.\"}; "
+        "'pause the music' -> {\"cmd\": \"playerctl pause\", \"reply\": \"Paused.\"}; "
+        "'play the next song' -> {\"cmd\": \"playerctl next\", \"reply\": \"Next track.\"}; "
+        "'how are you?' -> {\"cmd\": \"\", \"reply\": \"Doing well, thanks. What can I do for you?\"}.\n"
+        f"Context: {context}\n"
+        f"User: {text}"
+    )
+    try:
+        res = requests.post(
+            f"{OLLAMA_URL}/api/generate",
+            json={"model": LLM_MODEL, "prompt": prompt, "format": "json", "stream": False,
+                  "keep_alive": "30m", "options": {"num_predict": 160, "temperature": 0.4}},
+            timeout=90,
+        ).json()
+        data = json.loads(res.get("response", "{}") or "{}")
+    except Exception:
+        return "Couldn't reach the local model."
+    cmd = str(data.get("cmd", "") or "").strip()
+    reply = str(data.get("reply", "") or "Done.")
+    if cmd:
+        argv = check_allowed(cmd)
+        if argv is None:
+            return "Sorry, I'm not allowed to run that."
+        try:
+            subprocess.Popen(argv, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            return "That command isn't installed."
+    return reply
+
+
+# Commands the LLM may run. Key = binary, value = allowed first argument
+# (subcommand), or None meaning any arguments are fine.
+CONTROL_CMDS = {
+    "pactl": {"set-sink-volume", "set-sink-mute", "set-source-volume", "set-source-mute"},
+    "wpctl": {"set-volume", "set-mute"},
+    "brightnessctl": {"set", "-s", "-r"},
+    "playerctl": {"play", "pause", "play-pause", "next", "previous", "stop"},
+    "xdg-open": None,
+}
+# Desktop apps Jarvis may launch, if installed. Add your own with JARVIS_EXTRA_APPS=app1,app2.
+APP_CANDIDATES = [
+    # browsers
+    "firefox", "chromium", "google-chrome-stable", "brave", "brave-browser", "vivaldi", "librewolf",
+    # file managers
+    "dolphin", "nautilus", "thunar", "nemo", "pcmanfm", "pcmanfm-qt", "caja",
+    # terminals
+    "konsole", "gnome-terminal", "kgx", "ptyxis", "xfce4-terminal", "tilix", "alacritty", "kitty", "foot", "wezterm",
+    # editors
+    "kate", "kwrite", "gedit", "gnome-text-editor", "mousepad", "xed", "pluma", "code",
+    # screenshots
+    "spectacle", "gnome-screenshot", "flameshot", "xfce4-screenshooter",
+    # settings, calculators, music
+    "systemsettings", "gnome-control-center", "xfce4-settings-manager", "cinnamon-settings",
+    "kcalc", "gnome-calculator", "galculator", "spotify", "vlc", "rhythmbox", "elisa",
+]
+APPS = [a for a in dict.fromkeys(APP_CANDIDATES + [x.strip() for x in os.environ.get("JARVIS_EXTRA_APPS", "").split(",") if x.strip()])
+        if shutil.which(a)]
+ALLOWED_CMDS = {**{k: v for k, v in CONTROL_CMDS.items() if shutil.which(k)}, **{a: None for a in APPS}}
+SHELL_META = set(";|&`$<>\n\\(){}")
+
+
+def check_allowed(cmd):
+    """Returns argv list if cmd is on the allowlist, else None. Never uses a shell."""
+    import shlex
+    if any(c in SHELL_META for c in cmd):
+        return None
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    binary = argv[0]
+    if binary not in ALLOWED_CMDS:  # rejects paths, sudo, rm, etc.
+        return None
+    subs = ALLOWED_CMDS[binary]
+    if subs is not None and (len(argv) < 2 or argv[1] not in subs):
+        return None
+    if binary == "xdg-open" and (len(argv) != 2 or not argv[1].startswith(("http://", "https://"))):
+        return None
+    return argv
+
+
+def rms_of(data):
+    return float(np.sqrt(np.mean(data.astype(np.float32) ** 2)))
+
+
+def _similar(a, b):
+    """Cheap echo check: is a mostly the same text as b?"""
+    import difflib
+    a = (a or "").strip()
+    b = (b or "").strip()
+    if not a or not b:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() > 0.6
+
+
+_CMD_WORDS = ("افتح، اقفل، بريف، الترمنال، فولدر، ملف، مجلد، اكتب، كود، بايثون، "
+              "شغل، وقف، الموسيقى، الصوت، الشاشة، الوقت، التاريخ، افتكر، مهمة، طابور، "
+              "نظم، داونلودز، ابحث، يوتيوب، جوجل، سكرين، شوت، لقطة، البرنامج، روبوس").replace("،", " ").split()
+
+
+def _hotword_spam(text):
+    """True when the transcript is the decoder spitting out the hotword list."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    toks = [x for x in re.split(r"[\s،,.!?]+", t) if x]
+    if len(toks) < 4:
+        return False
+    hits = sum(1 for x in toks if x in _CMD_WORDS)
+    return hits >= 4 and hits >= 0.55 * len(toks)
+
+
+STOP_LISTEN = threading.Event()
+BACKGROUND = False
+
+
+def run_pipeline(mode, signals):
+    last_reply = [""]
+    try:
+        fs = 16000
+        chunk_size = 1600
+        play_chime("start")
+        signals.state_changed.emit("listening", "Listening..." if mode == "assist" else "Dictating (speak now)...")
+        rounds = 0
+        while True:
+            if STOP_LISTEN.is_set():
+                break
+            rounds += 1
+            chunks = []
+            has_spoken = False
+            with sd.InputStream(samplerate=fs, channels=1, dtype="int16") as stream:
+                noise = []
+                for _i in range(5):
+                    _d, _ = stream.read(chunk_size)
+                    if _i:
+                        noise.append(rms_of(_d))
+                threshold = min(max(float(np.median(noise)) * 1.8, 120.0), 1500.0)
+
+                if mode == "dictate":
+                    phrase_chunks = []
+                    silent_chunks = 0
+                    idle_chunks = 0
+                    while True:
+                        data, _ = stream.read(chunk_size)
+                        rms = rms_of(data)
+                        signals.level_changed.emit(min(1.0, rms / (threshold * 3.0)))
+                        if rms > threshold:
+                            has_spoken = True
+                            silent_chunks = 0
+                            idle_chunks = 0
+                            phrase_chunks.append(data)
+                        elif has_spoken:
+                            silent_chunks += 1
+                            phrase_chunks.append(data)
+                            if silent_chunks >= 5 or len(phrase_chunks) >= 18:
+                                audio = np.concatenate(phrase_chunks, axis=0).flatten().astype(np.float32)
+                                phrase_chunks = []
+                                has_spoken = False
+                                silent_chunks = 0
+                                text = transcribe_fast(audio)
+                                if text:
+                                    signals.state_changed.emit("speaking", "-> " + text[-34:])
+                                    inject_text(text)
+                                    signals.state_changed.emit("listening", "Dictating...")
+                        else:
+                            idle_chunks += 1
+                            if idle_chunks >= 22:
+                                break
+                    play_chime("stop")
+                    return
+
+                silent_chunks = 0
+                maxrms = 0.0
+                for _w in range(5):          # discard speaker tail / warm-up
+                    stream.read(chunk_size)
+                for _ in range(90):
+                    if STOP_LISTEN.is_set():
+                        break
+                    data, _ = stream.read(chunk_size)
+                    chunks.append(data)
+                    rms = rms_of(data)
+                    maxrms = max(maxrms, rms)
+                    signals.level_changed.emit(min(1.0, rms / (threshold * 3.0)))
+                    if rms > threshold:
+                        has_spoken = True
+                        silent_chunks = 0
+                    elif has_spoken:
+                        silent_chunks += 1
+                        if silent_chunks >= 12:
+                            break
+                    elif len(chunks) > 40:
+                        break
+
+            if not has_spoken:
+                _dbg("round %d: no speech (thr=%.0f max=%.0f)" % (rounds, threshold, maxrms))
+                if rounds == 1:
+                    play_chime("stop")
+                return
+
+            signals.state_changed.emit("thinking", "Thinking...")
+            audio = np.concatenate(chunks, axis=0).flatten().astype(np.float32)
+            text = transcribe_fast(audio)
+            _dbg("transcript=%r" % (text,))
+            if _hotword_spam(text):
+                _dbg("dropped hotword spam: %r" % text[:60])
+                if STOP_LISTEN.is_set():
+                    play_chime("stop")
+                    return
+                continue
+            if text:
+                signals.state_changed.emit("heard", "سمعت: " + text)
+            if not text or len(text.strip()) < 4:
+                if rounds >= 2:
+                    play_chime("stop")
+                    return
+                continue
+
+            if last_reply[0] and _similar(text, last_reply[0]):
+                _dbg("ignoring echo of own reply: %r" % text[:40])
+                continue
+            if re.search("\u062e\u0644\u0627\u0635|\u0643\u0641\u0627\u064a\u0629|stop|bye|enough", text.lower()):
+                signals.state_changed.emit("speaking", "\u062a\u0645\u0627\u0645")
+                speak("\u062a\u0645\u0627\u0645.")
+                break
+
+            reply = execute_action(text)
+            _dbg("reply=%r" % (reply,))
+            last_reply[0] = reply or ""
+            log_exchange(text, reply)
+            signals.state_changed.emit("speaking", reply)
+            speak(reply)
+            time.sleep(0.55)
+            signals.state_changed.emit("listening", "Listening...")
+        play_chime("stop")
+    except Exception as e:
+        signals.state_changed.emit("thinking", f"Err: {str(e)[:30]}")
+        import traceback
+        _dbg("EXCEPTION: " + traceback.format_exc())
+        time.sleep(2.0)
+    finally:
+        release_lock()
+        signals.finished.emit()
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def acquire_lock():
+    """Returns True if we got the lock. Clears stale locks left by crashed runs."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            with os.fdopen(fd, "w") as f:
+                f.write(str(os.getpid()))
+            return True
+        except FileExistsError:
+            try:
+                with open(LOCK_FILE) as f:
+                    pid = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                pid = 0
+            if pid and pid_alive(pid):
+                try:
+                    age = time.time() - os.path.getmtime(LOCK_FILE)
+                except OSError:
+                    age = 0.0
+                if age < 200 and pid != os.getpid():
+                    _dbg("taking over from running instance %s" % pid)
+                    try:
+                        os.kill(pid, 15)
+                        time.sleep(0.8)
+                    except OSError:
+                        pass
+            try:
+                os.remove(LOCK_FILE)  # stale
+            except FileNotFoundError:
+                pass
+    return False
+
+
+def release_lock():
+    try:
+        with open(LOCK_FILE) as f:
+            if f.read().strip() == str(os.getpid()):
+                os.remove(LOCK_FILE)
+    except (OSError, ValueError):
+        pass
+
+
+def doctor():
+    """`jarvis-ctl doctor`: check every piece Jarvis needs and print what works."""
+    ok_all = True
+
+    def row(ok, name, detail, required=True):
+        nonlocal ok_all
+        mark = "\033[32m ok \033[0m" if ok else ("\033[31mFAIL\033[0m" if required else "\033[33mwarn\033[0m")
+        ok_all &= ok or not required
+        print(f"[{mark}] {name:<16} {detail}")
+
+    print(f"Session: {SESSION}, desktop: {_desktop_name()}\n")
+    row(QT_ERROR is None, "overlay (Qt)", "PySide6 loaded" if QT_ERROR is None else
+        f"{QT_ERROR}. Install your distro's OpenGL/EGL and xcb-cursor libraries (./install.sh --deps)")
+    try:
+        dev = sd.query_devices(kind="input")
+        row(True, "microphone", dev["name"])
+    except Exception as e:
+        row(False, "microphone", f"no input device ({e})")
+    try:
+        dev = sd.query_devices(kind="output")
+        row(True, "speaker", dev["name"])
+    except Exception as e:
+        row(False, "speaker", f"no output device ({e})")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(SOCK_PATH)
+        row(True, "speech-to-text", f"jarvis-daemon listening on {SOCK_PATH}")
+    except OSError:
+        row(False, "speech-to-text", f"jarvis-daemon not reachable at {SOCK_PATH} "
+                                     "(systemctl --user status jarvis-daemon)")
+    try:
+        tags = requests.get(f"{OLLAMA_URL}/api/tags", timeout=3).json().get("models", [])
+        names = {m.get("name") for m in tags}
+        have = LLM_MODEL in names or f"{LLM_MODEL}:latest" in names
+        row(have, "language model", f"{LLM_MODEL} {'available' if have else 'not pulled: ollama pull ' + LLM_MODEL}"
+                                    f" at {OLLAMA_URL}")
+    except Exception:
+        row(False, "language model", f"Ollama not reachable at {OLLAMA_URL}")
+    audio, rate = synthesize("test")
+    row(audio is not None, "voice", VOICE_MODEL if audio is not None else f"can't synthesize with {VOICE_MODEL}")
+    tools = typing_tools()
+    row(bool(tools), "dictation typing", ", ".join(tools) if tools else
+        "no typing tool: install ydotool (any), wtype (wlroots Wayland) or xdotool (X11)", required=False)
+    row("pactl" in ALLOWED_CMDS or "wpctl" in ALLOWED_CMDS, "volume control",
+        "pactl" if "pactl" in ALLOWED_CMDS else ("wpctl" if "wpctl" in ALLOWED_CMDS else "install pactl or wpctl"),
+        required=False)
+    row("playerctl" in ALLOWED_CMDS, "media control", "playerctl" if "playerctl" in ALLOWED_CMDS
+        else "install playerctl", required=False)
+    row("brightnessctl" in ALLOWED_CMDS, "brightness", "brightnessctl" if "brightnessctl" in ALLOWED_CMDS
+        else "install brightnessctl (laptops)", required=False)
+    row(bool(APPS), "apps", ", ".join(APPS) or "none of the known apps found", required=False)
+    print("\nEverything required is working." if ok_all else "\nFix the FAIL lines above, then run this again.")
+    return 0 if ok_all else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "assist" and not os.environ.get("ROBOOS_PILL"):
+        _ui = os.path.join(os.path.expanduser("~"), ".local/bin/roboos-ui")
+        if os.path.exists(_ui):
+            os.execv(_ui, [_ui])
+    if len(sys.argv) > 1 and sys.argv[1] in ("doctor", "--doctor"):
+        sys.exit(doctor())
+    if QT_ERROR is not None:
+        sys.exit(f"jarvis-ctl: Qt failed to load ({QT_ERROR}). Run: jarvis-ctl doctor")
+    if not acquire_lock():
+        sys.exit(0)
+
+    mode = sys.argv[1] if len(sys.argv) > 1 else "assist"
+    app = QApplication(sys.argv)
+    pill = SiriPill()
+    signals = WorkerSignals()
+    signals.state_changed.connect(pill.set_state)
+    signals.level_changed.connect(pill.set_level)
+    signals.finished.connect(app.quit)
+    pill.show()
+    threading.Thread(target=run_pipeline, args=(mode, signals), daemon=True).start()
+    try:
+        sys.exit(app.exec())
+    finally:
+        release_lock()

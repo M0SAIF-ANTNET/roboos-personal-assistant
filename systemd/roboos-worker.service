@@ -1,0 +1,11 @@
+[Unit]
+Description=RoboOS background task worker
+After=default.target
+
+[Service]
+ExecStart=/home/shon/.local/bin/roboos-worker
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

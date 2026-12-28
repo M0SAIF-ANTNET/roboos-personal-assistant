@@ -1,0 +1,82 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+"""RoboOS wake word listener (Arabic, Vosk)."""
+import json
+import os
+import queue
+import re
+import subprocess
+import time
+
+import sounddevice as sd
+from vosk import KaldiRecognizer, Model, SetLogLevel
+
+SetLogLevel(-1)
+HOME = os.path.expanduser("~")
+MODEL_DIR = os.environ.get("ROBOOS_VOSK", os.path.join(HOME, ".local/share/jarvis/vosk-ar"))
+BIN = os.path.join(HOME, ".local/bin/jarvis-ctl")
+LOG = "/tmp/jarvis-wake.log"
+TRIGGER = re.compile("(وبوس|روبوس|روبوز|روموس|روبس|robos|robus)", re.I)
+
+model = Model(MODEL_DIR)
+rec = KaldiRecognizer(model, 16000)
+q = queue.Queue()
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as f:
+            f.write(time.strftime("%H:%M:%S ") + str(msg) + "\n")
+    except Exception:
+        pass
+
+
+def cb(indata, frames, t, status):
+    q.put(bytes(indata))
+
+
+TRIG = "/tmp/jarvis-voice-trigger"
+
+
+def launch():
+    try:
+        open(TRIG, "w").close()
+    except OSError:
+        pass
+    running = subprocess.call(["pgrep", "-f", "bin/roboos-console"],
+                              stdout=subprocess.DEVNULL) == 0
+    closed_recently = False
+    try:
+        flag = os.path.join(HOME, ".local/share/jarvis/ui-closed")
+        if os.path.exists(flag):
+            closed_recently = (time.time() - os.path.getmtime(flag)) < 1800
+    except OSError:
+        closed_recently = False
+    if not running and not closed_recently:
+        ui = os.path.join(HOME, ".local/bin/roboos-ui")
+        if os.path.exists(ui):
+            subprocess.Popen([ui], start_new_session=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        else:
+            subprocess.Popen([BIN, "assist"], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL)
+
+
+print("roboos-wake: listening", flush=True)
+last = 0.0
+with sd.RawInputStream(samplerate=16000, blocksize=8000, dtype="int16",
+                       channels=1, callback=cb):
+    while True:
+        data = q.get()
+        if rec.AcceptWaveform(data):
+            text = json.loads(rec.Result()).get("text", "")
+            if text:
+                log("heard: " + text)
+                busy = os.path.exists(os.path.join(HOME, ".local/share/jarvis/jarvis.lock"))
+                if TRIGGER.search(text) and not busy and time.time() - last > 4:
+                    log("WAKE: " + text)
+                    last = time.time()
+                    rec.Reset()
+                    while not q.empty():
+                        q.get()
+                    launch()

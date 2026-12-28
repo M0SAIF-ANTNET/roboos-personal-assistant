@@ -1,0 +1,8 @@
+[Unit]
+Description=RoboOS proactive check
+
+[Service]
+Type=oneshot
+Environment=DISPLAY=:1
+Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
+ExecStart=/home/shon/.local/bin/roboos-proactive

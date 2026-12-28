@@ -1,0 +1,24 @@
+# credentials and local state
+jarvis.env
+*.env
+!config/jarvis.env.example
+
+# local data
+*.log
+__pycache__/
+*.pyc
+*.bak
+*.bak2
+sessions/
+memory.md
+history.log
+reminders.json
+ui-state.json
+proactive.json
+vosk-ar/
+*.wav
+*.jpg
+*.png
+
+# os
+.DS_Store

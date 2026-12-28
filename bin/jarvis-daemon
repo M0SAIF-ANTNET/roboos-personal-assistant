@@ -1,0 +1,128 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+import os, sys, socket, glob, ctypes, struct
+import numpy as np
+
+
+def _load_config():
+    """Load KEY=VALUE lines from ~/.config/jarvis/jarvis.env (real env vars win)."""
+    path = os.path.expanduser(os.environ.get("JARVIS_CONFIG", "~/.config/jarvis/jarvis.env"))
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    except OSError:
+        pass
+
+
+_load_config()
+
+for lib in glob.glob(os.path.join(sys.prefix, "lib/python*/site-packages/nvidia/*/lib/*.so*")):
+    try:
+        ctypes.CDLL(lib)
+    except OSError:
+        pass
+
+from faster_whisper import WhisperModel
+
+SOCK_PATH = os.environ.get("JARVIS_SOCK", os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "jarvis.sock"))
+if os.path.exists(SOCK_PATH):
+    os.remove(SOCK_PATH)
+
+WHISPER_MODEL = os.environ.get("JARVIS_WHISPER", "small.en")  # used on the GPU
+
+# Keep Whisper warm in NVIDIA VRAM permanently (~670MB VRAM for small.en)
+_CPU_MODEL = None
+model = None
+for _dev, _ct in (("cuda", "int8_float32"), ("cpu", "int8")):
+    try:
+        model = WhisperModel(WHISPER_MODEL, device=_dev, compute_type=_ct)
+        print("whisper: %s on %s/%s" % (WHISPER_MODEL, _dev, _ct), flush=True)
+        break
+    except Exception as e:
+        print("whisper %s/%s failed: %r" % (_dev, _ct, e), flush=True)
+if model is None:
+    model = WhisperModel(os.environ.get("JARVIS_WHISPER_CPU", "small"),
+                         device="cpu", compute_type="int8")
+
+PROMPT = ("المتكلم مصري بيقول أوامر قصيرة للكمبيوتر. "
+          "أوامر مثل: افتح بريف، اقفل الترمنال، اعمل فولدر، ايه الوقت، نظم الداونلودز، "
+          "شغل الموسيقى، اكتب كود بايثون، ضيف مهمة، ابحث في يوتيوب.")
+
+HOTWORDS = ("روبوس، افتح، اقفل، بريف، الترمنال، فولدر، ملف، مجلد، اكتب، كود، بايثون، "
+            "شغل، وقف، الموسيقى، الصوت، الشاشة، الوقت، التاريخ، افتكر، مهمة، طابور، "
+            "نظم، داونلودز، ابحث، يوتيوب، جوجل، سكرين شوت، لقطة، البرنامج")
+
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(SOCK_PATH)
+os.chmod(SOCK_PATH, 0o600)  # only this user may send audio
+server.listen(5)
+
+while True:
+    conn, _ = server.accept()
+    try:
+        raw_len = conn.recv(4)
+        if not raw_len:
+            continue
+        length = struct.unpack("!I", raw_len)[0]
+        buf = bytearray()
+        while len(buf) < length:
+            packet = conn.recv(65536)
+            if not packet:
+                break
+            buf.extend(packet)
+
+        audio = np.frombuffer(buf, dtype=np.float32)
+        try:
+            segments, _info = model.transcribe(
+            audio,
+            beam_size=5,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 350},
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
+            language=None,  # auto-detect: forcing ar turned English speech into Arabic gibberish
+            initial_prompt=PROMPT,
+            )
+            text = " ".join(s.text.strip() for s in segments).strip()
+            if text and getattr(_info, "language", "ar") not in ("ar", "en"):
+                print("ignored %s speech: %r" % (getattr(_info, "language", "?"), text[:60]), flush=True)
+                text = ""
+        except Exception as e:
+            print("transcribe failed, falling back to CPU: %r" % (e,), flush=True)
+            try:
+                if _CPU_MODEL is None:
+                    _CPU_MODEL = WhisperModel(os.environ.get("JARVIS_WHISPER_CPU", "small"),
+                                              device="cpu", compute_type="int8")
+                model = _CPU_MODEL
+                segments, _info = model.transcribe(
+                    audio,
+                    beam_size=5,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 350},
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6,
+                    log_prob_threshold=-1.0,
+                    language=None,  # auto-detect: forcing ar turned English speech into Arabic gibberish
+                        )
+                text = " ".join(s.text.strip() for s in segments).strip()
+                if text and getattr(_info, "language", "ar") not in ("ar", "en"):
+                    print("ignored %s speech: %r" % (getattr(_info, "language", "?"), text[:60]), flush=True)
+                    text = ""
+            except Exception as e2:
+                print("cpu fallback failed: %r" % (e2,), flush=True)
+                text = ""
+        conn.sendall(text.encode("utf-8"))
+    except Exception:
+        try:
+            conn.sendall(b"")
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass

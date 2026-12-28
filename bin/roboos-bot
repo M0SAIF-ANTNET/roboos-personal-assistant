@@ -1,0 +1,147 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""RoboOS Telegram bot: talk to the laptop assistant from the phone."""
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+HOME = os.path.expanduser("~")
+ENV_FILE = os.path.join(HOME, ".config/jarvis/jarvis.env")
+STATE = os.path.join(HOME, ".local/share/jarvis/proactive.json")
+LOG = "/tmp/jarvis-bot.log"
+
+
+def log(msg):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def token():
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("ROBOOS_TG_TOKEN="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return os.environ.get("ROBOOS_TG_TOKEN", "")
+
+
+def api(tok, method, params, timeout=60):
+    url = "https://api.telegram.org/bot%s/%s" % (tok, method)
+    data = urllib.parse.urlencode(params).encode()
+    try:
+        req = urllib.request.Request(url, data=data)
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log("%s failed: %r" % (method, e))
+        return {}
+
+
+def remember_chat(chat_id):
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    st["chat"] = str(chat_id)
+    st["bot_touch"] = time.time()
+    try:
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
+def load_ctl():
+    sys.argv = ["jarvis-ctl"]
+    from importlib.machinery import SourceFileLoader
+    return SourceFileLoader("jc", os.path.join(HOME, ".local/bin/jarvis-ctl")).load_module()
+
+
+def send_photo(tok, chat, path, caption):
+    boundary = "----roboos7f3a"
+    try:
+        with open(path, "rb") as f:
+            blob = f.read()
+    except OSError as e:
+        log("photo read failed: %r" % (e,))
+        return
+    parts = []
+    parts.append(("--" + boundary + "\r\n").encode())
+    parts.append(b'Content-Disposition: form-data; name="chat_id"\r\n\r\n')
+    parts.append((str(chat) + "\r\n").encode())
+    parts.append(("--" + boundary + "\r\n").encode())
+    parts.append(b'Content-Disposition: form-data; name="caption"\r\n\r\n')
+    parts.append((caption[:900] + "\r\n").encode())
+    parts.append(("--" + boundary + "\r\n").encode())
+    parts.append(b'Content-Disposition: form-data; name="photo"; filename="shot.jpg"\r\n')
+    parts.append(b"Content-Type: image/jpeg\r\n\r\n")
+    parts.append(blob)
+    parts.append(("\r\n--" + boundary + "--\r\n").encode())
+    body = b"".join(parts)
+    url = "https://api.telegram.org/bot%s/sendPhoto" % tok
+    req = urllib.request.Request(url, data=body)
+    req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+    try:
+        urllib.request.urlopen(req, timeout=60).read()
+    except Exception as e:
+        log("sendPhoto failed: %r" % (e,))
+
+
+def main():
+    tok = token()
+    if not tok:
+        log("no token")
+        return
+    ctl = load_ctl()
+    offset = 0
+    log("bot started")
+    while True:
+        d = api(tok, "getUpdates", {"timeout": 40, "offset": offset}, timeout=60)
+        for upd in d.get("result", []):
+            offset = max(offset, int(upd.get("update_id", 0)) + 1)
+            msg = upd.get("message") or {}
+            text = (msg.get("text") or "").strip()
+            chat = (msg.get("chat") or {}).get("id")
+            if not chat or not text:
+                continue
+            _rq = msg.get("reply_to_message") or {}
+            _rt = (_rq.get("text") or "").strip()
+            if _rt:
+                text = "الرسالة اللي هو رد عليها: " + _rt[:300] + "\nطلبه: " + text
+            remember_chat(chat)
+            log("in: %r" % text[:80])
+            if text.startswith("/start"):
+                reply = "أهلاً. أنا روبوس، شغال على اللابتوب. اكتب اللي عايزه."
+            else:
+                try:
+                    short_chat = bool(re.match(
+                        "^(هاي|هلا|ازيك|إزيك|صباح|مساء|شكرا|تمام|اوك|أوك|انت مين|مين انت|"
+                        "ايه اخبارك|عامل ايه|hello|hi|thanks)", text.strip(), re.I))
+                    if short_chat:
+                        reply = ctl.answer_once(text) or "مش لاقي رد."
+                    else:
+                        reply = ctl.execute_action(text) or "مش لاقي رد."
+                except Exception as e:
+                    log("execute failed: %r" % (e,))
+                    reply = "حصلت مشكلة في التنفيذ."
+            rtext = str(reply)[:4000]
+            mm = re.search(r"(/\S+\.jpg)", rtext)
+            if mm and os.path.exists(mm.group(1)):
+                send_photo(tok, chat, mm.group(1), rtext)
+            else:
+                api(tok, "sendMessage", {"chat_id": chat, "text": rtext})
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

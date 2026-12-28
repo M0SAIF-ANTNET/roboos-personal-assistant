@@ -1,0 +1,14 @@
+[Unit]
+Description=RoboOS screen share (portal ScreenCast)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/shon/.local/bin/roboos-screend.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

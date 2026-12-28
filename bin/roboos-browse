@@ -1,0 +1,214 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""Minimal Chrome DevTools Protocol driver for the owner's Brave browser."""
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import time
+import urllib.request
+
+PORT = int(os.environ.get("ROBOOS_CDP_PORT", "9222"))
+
+
+def http_json(path):
+    with urllib.request.urlopen("http://127.0.0.1:%d%s" % (PORT, path), timeout=8) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+TAB_FILE = "/tmp/roboos-tab"
+
+
+def _tabs():
+    return [t for t in http_json("/json/list") if t.get("type") == "page"]
+
+
+def _recorded():
+    try:
+        tid = open(TAB_FILE).read().strip()
+    except OSError:
+        return None
+    if not tid:
+        return None
+    for t in _tabs():
+        if t.get("id") == tid:
+            return t
+    return None
+
+
+def new_tab(url):
+    from urllib.parse import quote
+    req = urllib.request.Request("http://127.0.0.1:%d/json/new?%s" % (PORT, quote(url, safe="")),
+                                 method="PUT")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.loads(r.read().decode("utf-8"))
+    try:
+        with open(TAB_FILE, "w") as f:
+            f.write(d.get("id", ""))
+    except OSError:
+        pass
+    return d
+
+
+def close_tab():
+    t = _recorded()
+    if t:
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/json/close/%s" % (PORT, t["id"]),
+                                         method="PUT")
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception:
+            pass
+    try:
+        os.remove(TAB_FILE)
+    except OSError:
+        pass
+
+
+def page_ws():
+    t = _recorded()
+    if t is None:
+        tabs = _tabs()
+        if not tabs:
+            raise SystemExit("no page open")
+        t = tabs[0]
+    return t["webSocketDebuggerUrl"]
+
+
+def _split(url):
+    rest = url.split("://", 1)[1]
+    hostport, path = rest.split("/", 1)
+    host, port = hostport.split(":")
+    return host, int(port), "/" + path
+
+
+class WS:
+    def __init__(self, url):
+        host, port, path = _split(url)
+        self.s = socket.create_connection((host, port), timeout=20)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n"
+               "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+               % (path, host, port, key))
+        self.s.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += self.s.recv(4096)
+        if b"101" not in buf.split(b"\r\n")[0]:
+            raise SystemExit("handshake failed")
+        self.buf = buf.split(b"\r\n\r\n", 1)[1]
+        self.id = 0
+
+    def _frame(self, data):
+        mask = os.urandom(4)
+        n = len(data)
+        head = b"\x81"
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack("!H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack("!Q", n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.s.sendall(head + mask + masked)
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise SystemExit("connection closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv_frame(self):
+        b1, b2 = self._read(2)
+        n = b2 & 0x7F
+        if n == 126:
+            n = struct.unpack("!H", self._read(2))[0]
+        elif n == 127:
+            n = struct.unpack("!Q", self._read(8))[0]
+        return self._read(n)
+
+    def call(self, method, params=None, timeout=25):
+        self.id += 1
+        mid = self.id
+        self._frame(json.dumps({"id": mid, "method": method, "params": params or {}}).encode())
+        end = time.time() + timeout
+        while time.time() < end:
+            msg = json.loads(self.recv_frame().decode("utf-8", "ignore"))
+            if msg.get("id") == mid:
+                return msg.get("result", {})
+        raise SystemExit("timeout")
+
+
+def js(ws, expr, timeout=25):
+    r = ws.call("Runtime.evaluate",
+                {"expression": expr, "returnByValue": True, "awaitPromise": True}, timeout)
+    return (r.get("result") or {}).get("value")
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: open|text|links|click|fill|submit|shot|eval")
+        return
+    cmd = sys.argv[1]
+    if cmd == "open":
+        _u = sys.argv[2]
+        if not _u.startswith("http"):
+            _u = "https://" + _u
+        if _recorded() is None:
+            new_tab(_u)
+    ws = WS(page_ws())
+    ws.call("Page.enable")
+    ws.call("Runtime.enable")
+    if cmd == "open":
+        url = sys.argv[2]
+        if not url.startswith("http"):
+            url = "https://" + url
+        ws.call("Page.navigate", {"url": url})
+        for _ in range(40):
+            time.sleep(0.4)
+            if js(ws, "document.readyState") == "complete":
+                break
+        print(js(ws, "document.title") or url)
+    elif cmd == "text":
+        print(js(ws, "document.body ? document.body.innerText.slice(0,4000) : ''") or "")
+    elif cmd == "links":
+        print(js(ws, "JSON.stringify([...document.querySelectorAll('a')].slice(0,40).map(a=>[(a.innerText||'').trim().slice(0,60), a.href]))") or "[]")
+    elif cmd == "click":
+        target = sys.argv[2]
+        out = js(ws, """(() => {const t=%s; const els=[...document.querySelectorAll('a,button,[role=button],input[type=submit]')];
+          const el=els.find(e=>((e.innerText||e.value||'').trim()).toLowerCase().includes(t.toLowerCase()));
+          if(!el) return 'not found'; el.click(); return 'clicked: '+((el.innerText||el.value||'').trim().slice(0,50));})()""" % json.dumps(target))
+        print(out or "not found")
+    elif cmd == "fill":
+        field, value = sys.argv[2], sys.argv[3]
+        out = js(ws, """(() => {const f=%s, v=%s;
+          const els=[...document.querySelectorAll('input,textarea,select')];
+          const el=els.find(e=>((e.placeholder||'')+' '+(e.name||'')+' '+(e.id||'')+' '+(e.getAttribute('aria-label')||'')).toLowerCase().includes(f.toLowerCase()));
+          if(!el) return 'not found'; el.focus(); el.value=v;
+          el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
+          return 'filled '+(el.name||el.id||el.placeholder||'');})()""" % (json.dumps(field), json.dumps(value)))
+        print(out or "not found")
+    elif cmd == "submit":
+        ws.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+        ws.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+        print("submitted")
+    elif cmd == "shot":
+        path = sys.argv[2]
+        r = ws.call("Page.captureScreenshot", {"format": "png"}, 40)
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(r.get("data", "")))
+        print(path)
+    elif cmd == "close":
+        close_tab()
+        print("closed")
+    elif cmd == "eval":
+        print(js(ws, sys.argv[2]))
+
+
+if __name__ == "__main__":
+    main()

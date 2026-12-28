@@ -1,0 +1,11 @@
+[Unit]
+Description=RoboOS wake word listener (Arabic)
+After=default.target
+
+[Service]
+ExecStart=/home/shon/.local/bin/roboos-wake
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

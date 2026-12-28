@@ -1,0 +1,15 @@
+[Unit]
+Description=Brave with CDP for RoboOS
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:1
+Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
+Environment=HOME=/home/shon
+ExecStart=/snap/bin/brave --remote-debugging-port=9222 --restore-last-session
+Restart=no
+KillMode=process
+
+[Install]
+WantedBy=default.target

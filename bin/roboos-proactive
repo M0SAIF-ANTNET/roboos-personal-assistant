@@ -1,0 +1,254 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""RoboOS proactive assistant."""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(HOME, ".local/share/jarvis")
+STATE = os.path.join(DATA, "proactive.json")
+TASKS = os.path.join(DATA, "tasks.json")
+BROWSE = os.path.join(HOME, ".local/bin/roboos-browse")
+LOG = "/tmp/jarvis-proactive.log"
+ENV_FILE = os.path.join(HOME, ".config/jarvis/jarvis.env")
+
+MAX_PER_DAY = 4
+QUIET_FROM, QUIET_TO = 23, 8
+REPEAT_HOURS = 20
+
+
+def log(msg):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def load_env():
+    vals = {}
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    for k in ("ROBOOS_TG_TOKEN", "ROBOOS_TG_CHAT"):
+        if os.environ.get(k):
+            vals[k] = os.environ[k]
+    return vals
+
+
+def load_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    try:
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        log("state save failed: %r" % (e,))
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def notify(title, body):
+    try:
+        subprocess.run(["notify-send", "-a", "RoboOS", title, body], timeout=10)
+    except Exception as e:
+        log("notify failed: %r" % (e,))
+
+
+def tg_send(env, text):
+    tok = env.get("ROBOOS_TG_TOKEN")
+    chat = env.get("ROBOOS_TG_CHAT")
+    if not tok or not chat:
+        return False
+    data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+    url = "https://api.telegram.org/bot%s/sendMessage" % tok
+    try:
+        req = urllib.request.Request(url, data=data)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8")).get("ok", False)
+    except Exception as e:
+        log("tg send failed: %r" % (e,))
+        return False
+
+
+def browse(args, timeout=60):
+    env = dict(os.environ)
+    env["ROBOOS_CDP_PORT"] = "9222"
+    cmd = [BROWSE] + list(args)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return (r.stdout or "").strip()
+    except Exception as e:
+        log("browse failed: %r" % (e,))
+        return ""
+
+
+CAL_JS = "document.body.innerText.slice(0,3000)"
+
+
+def at_laptop():
+    """True when he is actually at the laptop."""
+    try:
+        out = subprocess.run(["gdbus", "call", "--session", "--dest",
+                              "org.gnome.Mutter.IdleMonitor", "--object-path",
+                              "/org/gnome/Mutter/IdleMonitor/Core", "--method",
+                              "org.gnome.Mutter.IdleMonitor.GetIdletime"],
+                             capture_output=True, text=True, timeout=10).stdout
+        m = re.search(r"(\d+)", out)
+        if m:
+            return int(m.group(1)) < 5 * 60 * 1000
+    except Exception as e:
+        log("idle check failed: %r" % (e,))
+    return True
+
+
+def calendar_upcoming():
+    txt = browse(["eval", CAL_JS], timeout=40)
+    if not txt or "calendar" not in txt.lower():
+        browse(["open", "https://calendar.google.com/calendar/u/0/r/agenda"], timeout=70)
+        time.sleep(4)
+        txt = browse(["eval", CAL_JS], timeout=40)
+    if not txt:
+        return []
+    lines = [l.strip() for l in txt.splitlines() if l.strip()]
+    out = []
+    for i, l in enumerate(lines):
+        if re.match(r"^\d{1,2}(:\d{2})?\s*(AM|PM)$", l, re.I):
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            if nxt and not re.match(r"^\d{1,2}(:\d{2})?\s*(AM|PM)$", nxt, re.I):
+                out.append((l, nxt))
+    return out[:6]
+
+
+def calendar_soon():
+    cands = []
+    now = time.time()
+    lt = time.localtime(now)
+    for when, title in calendar_upcoming():
+        m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)$", when, re.I)
+        if not m:
+            continue
+        hh = int(m.group(1)) % 12
+        if m.group(3).upper() == "PM":
+            hh += 12
+        mm = int(m.group(2) or 0)
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, hh, mm, 0, 0, 0, -1))
+        mins = int((start - now) / 60.0)
+        if 0 <= mins <= 90:
+            key = "cal:" + title[:40] + when
+            cands.append((key, "عندك %s الساعة %s، بعد %d دقيقة." % (title, when, mins)))
+    return cands
+
+
+def task_candidates():
+    tasks = load_json(TASKS, [])
+    out = []
+    for t in tasks:
+        if t.get("status") == "done":
+            continue
+        text = (t.get("text") or "").strip()
+        if not text:
+            continue
+        key = "task:" + str(t.get("id"))
+        out.append((key, "فاضل من مهامك: " + text + ". تحب نكملها؟"))
+        break
+    return out
+
+
+def discover_chat(env):
+    tok = env.get("ROBOOS_TG_TOKEN")
+    if not tok:
+        return None
+    req = urllib.request.Request("https://api.telegram.org/bot%s/getUpdates" % tok)
+    try:
+        resp = urllib.request.urlopen(req, timeout=20)
+        data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        log("getUpdates failed: %r" % (e,))
+        return None
+    ups = data.get("result") or []
+    for upd in reversed(ups):
+        msg = upd.get("message") or upd.get("edited_message") or {}
+        chat = msg.get("chat") or {}
+        if chat.get("id"):
+            return str(chat["id"])
+    return None
+
+
+def main():
+    env = load_env()
+    st = load_state()
+    today = time.strftime("%Y-%m-%d")
+    if st.get("day") != today:
+        st["day"] = today
+        st["count"] = 0
+    if "--discover" in sys.argv:
+        chat = discover_chat(env)
+        print("chat_id:", chat)
+        if chat:
+            st["chat"] = chat
+            save_state(st)
+        return
+    dry = "--dry" in sys.argv
+    hour = time.localtime().tm_hour
+    quiet = hour >= QUIET_FROM or hour < QUIET_TO
+    if quiet and not dry:
+        log("quiet hours")
+        return
+    if st.get("count", 0) >= MAX_PER_DAY and not dry:
+        log("daily limit reached")
+        return
+    cands = calendar_soon() + task_candidates()
+    sent = st.get("sent", {})
+    now = time.time()
+    for key, msg in cands:
+        if now - sent.get(key, 0) < REPEAT_HOURS * 3600:
+            continue
+        log("candidate %s -> %s" % (key, msg))
+        if dry:
+            print("DRY:", msg)
+            return
+        chat = env.get("ROBOOS_TG_CHAT") or st.get("chat")
+        if chat:
+            env["ROBOOS_TG_CHAT"] = chat
+        phone_recent = (now - st.get("bot_touch", 0)) < 30 * 60
+        want_phone = phone_recent or not at_laptop()
+        ok = tg_send(env, msg) if (want_phone and chat) else False
+        if not ok:
+            notify("روبوس", msg)
+        sent[key] = now
+        st["sent"] = sent
+        st["count"] = st.get("count", 0) + 1
+        save_state(st)
+        log("sent via %s" % ("telegram" if ok else "desktop"))
+        return
+    log("nothing worth sending")
+
+
+if __name__ == "__main__":
+    main()

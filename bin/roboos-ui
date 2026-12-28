@@ -1,0 +1,27 @@
+#!/bin/bash
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ -z "$DISPLAY" ]; then
+  for d in :0 :1 :2 :3; do
+    if xdpyinfo -display "$d" >/dev/null 2>&1; then export DISPLAY="$d"; break; fi
+  done
+fi
+[ -z "$DISPLAY" ] && export DISPLAY=:0
+if [ -z "$XAUTHORITY" ]; then
+  for a in "$XDG_RUNTIME_DIR/gdm/Xauthority" "$HOME/.Xauthority"; do
+    [ -f "$a" ] && { export XAUTHORITY="$a"; break; }
+  done
+fi
+export QT_QPA_PLATFORM=xcb
+if pgrep -f "bin/roboos-console" >/dev/null 2>&1; then
+  touch /tmp/jarvis-voice-trigger
+  sleep 2
+  WID=$(xwininfo -root -children 2>/dev/null | awk '/"RoboOS": \("roboos-console"/{print $1; exit}')
+  if [ -z "$WID" ]; then
+    systemctl --user restart roboos-console >/dev/null 2>&1
+  elif ! xwininfo -id "$WID" 2>/dev/null | grep -q "IsViewable"; then
+    systemctl --user restart roboos-console >/dev/null 2>&1
+  fi
+  exit 0
+fi
+
+exec /home/shon/.local/bin/roboos-console "$@"
