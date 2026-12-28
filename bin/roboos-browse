@@ -173,9 +173,19 @@ def main():
             time.sleep(0.4)
             if js(ws, "document.readyState") == "complete":
                 break
+        for _ in range(8):
+            time.sleep(0.8)
+            if len((js(ws, "document.body ? document.body.innerText : ''") or "").strip()) > 200:
+                break
         print(js(ws, "document.title") or url)
     elif cmd == "text":
-        print(js(ws, "document.body ? document.body.innerText.slice(0,4000) : ''") or "")
+        out = ""
+        for _ in range(14):
+            out = js(ws, "document.body ? document.body.innerText : ''") or ""
+            if len(out.strip()) > 200:
+                break
+            time.sleep(1.0)
+        print(out[:4000])
     elif cmd == "links":
         print(js(ws, "JSON.stringify([...document.querySelectorAll('a')].slice(0,40).map(a=>[(a.innerText||'').trim().slice(0,60), a.href]))") or "[]")
     elif cmd == "click":

@@ -2490,13 +2490,25 @@ def apply_prep(text):
              "each naming the concrete proof), gaps (up to 3 short strings: what the candidate lacks), "
              "answer (one paragraph, first person, English, 60 to 90 words, connecting the candidate's real "
              "work to what this employer needs; no cliches, no invented facts, only what the profile supports).")
+    raw = ""
     try:
-        d = _llm_json("PROFILE:\n" + json.dumps(prof, ensure_ascii=False)[:2500] +
-                      "\n\nOPPORTUNITY PAGE:\n" + page[:4000],
-                      system=sys_p, timeout=200, model=(BIG_MODEL or pick_model(text)))
+        raw = _llm_raw("PROFILE:\n" + json.dumps(prof, ensure_ascii=False)[:2000] +
+                       "\n\nOPPORTUNITY PAGE:\n" + page[:3000],
+                       system=sys_p, model=(BIG_MODEL or pick_model(text)),
+                       timeout=220, max_tokens=800)
     except Exception as e:
         _dbg("apply_prep failed: %r" % (e,))
-        return "الموديل مش بيرد دلوقتي."
+    d = {}
+    if raw:
+        i, j = raw.find("{"), raw.rfind("}")
+        if i != -1 and j > i:
+            try:
+                d = json.loads(raw[i:j + 1])
+            except Exception:
+                d = {}
+    if not d and raw and raw.strip():
+        return _clean(raw)[:1500]
+
     def _join(key):
         v = d.get(key) or []
         if isinstance(v, str):
@@ -2512,6 +2524,14 @@ def apply_prep(text):
     ans = _clean(str(d.get("answer", "")))
     if ans:
         out.append("مسودة إجابة:\n" + ans)
+    if not out:
+        for k in ("analysis", "summary", "say", "answer", "result", "text"):
+            v = d.get(k)
+            if isinstance(v, str) and v.strip():
+                out.append(_clean(v))
+                break
+    if not out and d:
+        out.append(json.dumps(d, ensure_ascii=False)[:900])
     return "\n\n".join(out) if out else "مش قادر أطلع تحليل من الصفحة دي."
 
 
