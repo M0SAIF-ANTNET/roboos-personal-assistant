@@ -157,7 +157,7 @@ def main():
     cmd = sys.argv[1]
     if cmd == "open":
         _u = sys.argv[2]
-        if not _u.startswith("http"):
+        if not _u.startswith(("http", "file:", "data:")):
             _u = "https://" + _u
         if _recorded() is None:
             new_tab(_u)
@@ -166,7 +166,7 @@ def main():
     ws.call("Runtime.enable")
     if cmd == "open":
         url = sys.argv[2]
-        if not url.startswith("http"):
+        if not url.startswith(("http", "file:", "data:")):
             url = "https://" + url
         ws.call("Page.navigate", {"url": url})
         for _ in range(40):
@@ -264,6 +264,13 @@ def main():
           return 'no form';
         })()""")
         print(out or "no form")
+    elif cmd == "pdf":
+        path = sys.argv[2]
+        out = ws.call("Page.printToPDF", {"printBackground": True, "preferCSSPageSize": True})
+        data = base64.b64decode(out.get("data", ""))
+        with open(path, "wb") as f:
+            f.write(data)
+        print("saved %d bytes to %s" % (len(data), path))
     elif cmd == "shot":
         path = sys.argv[2]
         r = ws.call("Page.captureScreenshot", {"format": "png"}, 40)

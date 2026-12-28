@@ -1,0 +1,77 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""Send a file to the owner on Telegram."""
+import json
+import os
+import sys
+import urllib.request
+
+HOME = os.path.expanduser("~")
+ENV = os.path.join(HOME, ".config/jarvis/jarvis.env")
+STATE = os.path.join(HOME, ".local/share/jarvis/proactive.json")
+
+
+def env_val(key):
+    try:
+        with open(ENV, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return os.environ.get(key, "")
+
+
+def chat_id():
+    c = env_val("ROBOOS_TG_CHAT")
+    if c:
+        return c
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return str(json.load(f).get("chat") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: roboos-send-file <path> [caption]")
+        return 2
+    path = os.path.abspath(os.path.expanduser(sys.argv[1]))
+    caption = sys.argv[2] if len(sys.argv) > 2 else ""
+    tok, chat = env_val("ROBOOS_TG_TOKEN"), chat_id()
+    if not tok or not chat:
+        print("NO_CREDENTIALS")
+        return 1
+    if not os.path.exists(path):
+        print("MISSING " + path)
+        return 1
+    ext = os.path.splitext(path)[1].lower()
+    method = "sendPhoto" if ext in (".jpg", ".jpeg", ".png") else "sendDocument"
+    field = "photo" if method == "sendPhoto" else "document"
+    boundary = "----roboos" + str(os.getpid())
+    body = b""
+    for k, v in (("chat_id", chat), ("caption", caption)):
+        if v:
+            body += ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + k +
+                     "\"\r\n\r\n" + v + "\r\n").encode()
+    with open(path, "rb") as f:
+        data = f.read()
+    body += ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + field +
+             "\"; filename=\"" + os.path.basename(path) + "\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+             ).encode() + data + b"\r\n"
+    body += ("--" + boundary + "--\r\n").encode()
+    req = urllib.request.Request("https://api.telegram.org/bot%s/%s" % (tok, method), data=body,
+                                 headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            ok = json.loads(r.read().decode()).get("ok")
+        print("SENT" if ok else "FAILED")
+        return 0 if ok else 1
+    except Exception as e:
+        print("ERROR %r" % (e,))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,58 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""Create a GitHub repo, scaffold it with files, and push. Deterministic, no model."""
+import os
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+OWNER = "M0SAIF-ANTNET"
+
+
+def sh(cmd, cwd=None, timeout=120):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: roboos-repo <name> [private|public]")
+        return 2
+    name = sys.argv[1].strip()
+    vis = sys.argv[2] if len(sys.argv) > 2 else "private"
+    flag = "--private" if vis != "public" else "--public"
+    work = os.path.join(HOME, "Projects")
+    os.makedirs(work, exist_ok=True)
+    rc, out = sh("gh repo view %s/%s --json name" % (OWNER, name))
+    if rc == 0:
+        print("EXISTS " + name)
+        return 1
+    rc, out = sh("gh repo create %s/%s %s --description 'RoboOS scaffold' --clone" % (OWNER, name, flag), cwd=work)
+    if rc != 0:
+        print("CREATE_FAILED " + out.strip()[:300])
+        return 1
+    repo = os.path.join(work, name)
+    demo = os.path.join(repo, "demo")
+    os.makedirs(demo, exist_ok=True)
+    with open(os.path.join(demo, "hello.py"), "w", encoding="utf-8") as f:
+        f.write('print("hello from RoboOS")\n')
+    with open(os.path.join(demo, "notes.md"), "w", encoding="utf-8") as f:
+        f.write("# demo\n\ncreated by RoboOS on " + time.strftime("%Y-%m-%d %H:%M") + "\n")
+    with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as f:
+        f.write("# " + name + "\n\nScaffolded by RoboOS.\n")
+    sh("git checkout -q -b main", cwd=repo)
+    for cmd in ("git add -A",
+                "git -c user.name=M0SAIF-ANTNET -c user.email=eng.mohamedsaifelnasr@gmail.com commit -m 'Initial scaffold'",
+                "git push -u origin main"):
+        rc, out = sh(cmd, cwd=repo)
+        if rc != 0:
+            print("STEP_FAILED " + cmd + " :: " + out.strip()[:300])
+            return 1
+    rc, out = sh("gh api repos/%s/%s/contents --jq '.[].name'" % (OWNER, name))
+    print("OK https://github.com/%s/%s contents: %s" % (OWNER, name, " ".join(out.split())))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
