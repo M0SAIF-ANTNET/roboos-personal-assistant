@@ -690,6 +690,7 @@ def _run_shell(cmd, timeout=240):
         return 124, "timed out"
 
 
+SYS_WORDS = re.compile("مساحة|مساحه|رام|معالج|بروسيسور|نسخة|إصدار|اصدار|حرارة|مروحة|الذاكرة|التخزين|شبكة|الجهاز|السيرفر|cpu|ram|disk|memory", re.I)
 Q_WORDS = re.compile("ايه|إيه|ليه|ازاي|إزاي|كام|مين|امتى|إمتى|فين|هل |يعني ايه|معنى|اشرح|فسر|ايه الفرق|قولي|احكي|كلمني|عرفني|نصحني|رايك")
 ACT_WORDS = re.compile("افتح|اقفل|شغل|اعمل|نظم|امسح|انقل|حط|غير|نزل|ركب|ابعت|اكتب ملف|صور|سجل|شيل|ضيف|قس|اطبع")
 
@@ -2537,12 +2538,48 @@ def apply_prep(text):
     return "\n\n".join(out) if out else "مش قادر أطلع تحليل من الصفحة دي."
 
 
+def battery_status():
+    """Battery percentage and charging state from sysfs."""
+    base = "/sys/class/power_supply"
+    try:
+        bats = sorted(d for d in os.listdir(base) if d.startswith("BAT"))
+    except OSError:
+        bats = []
+    if not bats:
+        return "مفيش بطارية في الجهاز ده."
+    cap, st = None, ""
+    for b in bats:
+        try:
+            with open(os.path.join(base, b, "capacity")) as f:
+                cap = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        try:
+            with open(os.path.join(base, b, "status")) as f:
+                st = f.read().strip()
+        except OSError:
+            st = ""
+        break
+    if cap is None:
+        return "مش قادر أقرا البطارية."
+    word = {"Charging": "وبتتشحن", "Discharging": "وبتفضي", "Full": "ومليانة",
+            "Not charging": "ومش بتتشحن"}.get(st, "")
+    out = "البطارية " + str(cap) + "%"
+    if word:
+        out += " " + word
+    if cap <= 15 and st == "Discharging":
+        out += "، اشحنها"
+    return out + "."
+
+
 def execute_action(text, _no_follow=False):
     if not _no_follow:
         _r = _follow_up(text, _ctx_load())
         if _r:
             return _r
         _ctx_save(last=(text or "").strip())
+    if re.search("البطارية|بطارية|battery|الشاحن", text or "", re.I):
+        return battery_status()
     if re.search("قدم على|حلل الفرصة|الفرصة دي|الوظيفة دي|جهزلي اجابة|apply for", text or "", re.I):
         return apply_prep(text)
     if re.search("املا بياناتي|املأ بياناتي|بياناتي الاساسية|املا الفورم ببياناتي|fill my details", text or "", re.I):
@@ -2686,6 +2723,8 @@ def execute_action(text, _no_follow=False):
             return list_tasks()
         if CODE_WORDS.search(text) and re.search("اكتب|اعمل|سجل|انشئ|generate|write|شغال|خلي|عايز|محتاج|ابني|اعملي", text):
             return write_code(text)
+        if SYS_WORDS.search(text) and not CODE_WORDS.search(text):
+            return agent_run(text)
         if Q_WORDS.search(text) and not ACT_WORDS.search(text):
             return answer_once(text)
         return agent_run(text)
