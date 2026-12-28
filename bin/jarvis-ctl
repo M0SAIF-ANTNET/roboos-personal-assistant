@@ -2489,7 +2489,9 @@ def apply_prep(text):
              "employer asks for), fit (3 short strings: the strongest matching evidence from the profile, "
              "each naming the concrete proof), gaps (up to 3 short strings: what the candidate lacks), "
              "answer (one paragraph, first person, English, 60 to 90 words, connecting the candidate's real "
-             "work to what this employer needs; no cliches, no invented facts, only what the profile supports).")
+             "work to what this employer needs; no cliches, no invented facts, only what the profile supports). A gap must never be a skill or tool the profile "
+             "already lists: read the skills and experience fields first and leave that item out if it "
+             "is there.")
     raw = ""
     try:
         raw = _llm_raw("PROFILE:\n" + json.dumps(prof, ensure_ascii=False)[:2000] +
