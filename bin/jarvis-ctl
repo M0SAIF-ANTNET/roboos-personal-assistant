@@ -2473,12 +2473,56 @@ def autofill(text=None):
     return msg + "."
 
 
+def apply_prep(text):
+    """Read an opportunity, compare it with his profile, and draft an answer."""
+    prof = profile_json()
+    if not prof:
+        return "مفيش ملف بيانات عندي أشتغل بيه."
+    mm = re.search(r"https?://[^\s]+", text or "")
+    if mm:
+        _browse("open", mm.group(0), timeout=60)
+    page = _browse("text", timeout=60)
+    if not page:
+        return "مش قادر أقرا الصفحة. افتح الإعلان الأول."
+    sys_p = ("You help a candidate apply for a role. You get the candidate's profile as JSON and the text "
+             "of an opportunity page. Answer ONLY in JSON with keys: needs (3 to 5 short strings: what the "
+             "employer asks for), fit (3 short strings: the strongest matching evidence from the profile, "
+             "each naming the concrete proof), gaps (up to 3 short strings: what the candidate lacks), "
+             "answer (one paragraph, first person, English, 60 to 90 words, connecting the candidate's real "
+             "work to what this employer needs; no cliches, no invented facts, only what the profile supports).")
+    try:
+        d = _llm_json("PROFILE:\n" + json.dumps(prof, ensure_ascii=False)[:2500] +
+                      "\n\nOPPORTUNITY PAGE:\n" + page[:4000],
+                      system=sys_p, timeout=200, model=(BIG_MODEL or pick_model(text)))
+    except Exception as e:
+        _dbg("apply_prep failed: %r" % (e,))
+        return "الموديل مش بيرد دلوقتي."
+    def _join(key):
+        v = d.get(key) or []
+        if isinstance(v, str):
+            v = [v]
+        return "؛ ".join(str(x).strip() for x in v if str(x).strip())
+    out = []
+    if _join("needs"):
+        out.append("بيدوروا على: " + _join("needs"))
+    if _join("fit"):
+        out.append("اللي عندك ويرد عليهم: " + _join("fit"))
+    if _join("gaps"):
+        out.append("الناقص: " + _join("gaps"))
+    ans = _clean(str(d.get("answer", "")))
+    if ans:
+        out.append("مسودة إجابة:\n" + ans)
+    return "\n\n".join(out) if out else "مش قادر أطلع تحليل من الصفحة دي."
+
+
 def execute_action(text, _no_follow=False):
     if not _no_follow:
         _r = _follow_up(text, _ctx_load())
         if _r:
             return _r
         _ctx_save(last=(text or "").strip())
+    if re.search("قدم على|حلل الفرصة|الفرصة دي|الوظيفة دي|جهزلي اجابة|apply for", text or "", re.I):
+        return apply_prep(text)
     if re.search("املا بياناتي|املأ بياناتي|بياناتي الاساسية|املا الفورم ببياناتي|fill my details", text or "", re.I):
         return autofill(text)
     _set = settings_ctl(text)
