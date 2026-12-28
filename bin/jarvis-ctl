@@ -961,14 +961,34 @@ _SESSION_ENV = None
 
 
 def _session_env():
+    """Environment of the logged-in desktop, detected rather than assumed."""
     global _SESSION_ENV
-    if _SESSION_ENV is None:
-        env = dict(os.environ)
-        env.setdefault("DISPLAY", ":1")
-        env.setdefault("XAUTHORITY", "/run/user/1000/gdm/Xauthority")
-        env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
-        _SESSION_ENV = env
-    return _SESSION_ENV
+    if _SESSION_ENV is not None:
+        return _SESSION_ENV
+    env = dict(os.environ)
+    uid = os.getuid()
+    disp = None
+    try:
+        nums = [n[1:] for n in os.listdir("/tmp/.X11-unix")
+                if n.startswith("X") and n[1:].isdigit()]
+        for n in sorted(nums, key=int, reverse=True):
+            try:
+                if os.stat("/tmp/.X11-unix/X" + n).st_uid == uid:
+                    disp = ":" + n
+                    break
+            except OSError:
+                continue
+    except OSError:
+        pass
+    if disp:
+        env["DISPLAY"] = disp
+    for auth in ("/run/user/%d/gdm/Xauthority" % uid, os.path.expanduser("~/.Xauthority")):
+        if os.path.exists(auth):
+            env["XAUTHORITY"] = auth
+            break
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/%d/bus" % uid)
+    _SESSION_ENV = env
+    return env
 
 
 def notify(text, speak_it=True):
@@ -1410,6 +1430,8 @@ URL_RE = re.compile(r"(https?://[^\s]+|(?:www\.)?[a-z0-9][a-z0-9-]{1,62}\.(?:com
 
 APP_VERB = re.compile("افتح|شغل|روح|خش|open|launch|start", re.I)
 APP_LAUNCH = [
+    ("كروم|جوجل كروم|chrome|brave|برايف|فايرفوكس|فاير فوكس|firefox|المتصفح|browser", "المتصفح",
+     [["brave-browser"], ["google-chrome"], ["chromium"], ["chromium-browser"], ["firefox"]]),
     ("تيليجرام|تليجرام|تلجرام|telegram", "تيليجرام",
      [["/home/shon/Telegram/Telegram"], ["flatpak", "run", "org.telegram.desktop"], ["gtk-launch", "org.telegram.desktop"],
       ["telegram-desktop"], ["Telegram"]]),
@@ -1886,7 +1908,9 @@ def camera_shot(text):
 def settings_ctl(text):
     """Change system settings, or open the right settings panel. Returns a reply or None."""
     t = (text or "").strip()
-    if not SETTINGS_TRIG.search(t):
+    if not SETTINGS_TRIG.search(t) and not re.search(
+            "وضع ليلي|الوضع الليلي|غامق|دارك|فاتح|لا تزعجني|اشعارات|الإشعارات|الاشعارات|"
+            "الخط|الصوت|السطوع|الاضاءة|الإضاءة", t, re.I):
         return None
     low = t
     # dark / light
@@ -1898,6 +1922,13 @@ def settings_ctl(text):
         if _gset("org.gnome.desktop.interface", "color-scheme", "default"):
             _gset("org.gnome.desktop.interface", "gtk-theme", "Adwaita")
             return "خليت الوضع فاتح."
+    # volume up / down in Arabic
+    if re.search("علي الصوت|ارفع الصوت|زود الصوت|علي الفوليوم", low):
+        rc, _, _ = _sh(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+10%"])
+        return "عليت الصوت." if rc == 0 else "مش قادر أغير الصوت."
+    if re.search("وطي الصوت|قلل الصوت|نزل الصوت|وطي الفوليوم", low):
+        rc, _, _ = _sh(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-10%"])
+        return "وطيت الصوت." if rc == 0 else "مش قادر أغير الصوت."
     # night light
     if re.search("وضع ليلي|الوضع الليلي|night light", low):
         on = bool(re.search("شغل|فعل|open|on", low))
@@ -2296,7 +2327,93 @@ def see_screen(text):
     return out or "مش واضحلي حاجة في الشاشة."
 
 
-def execute_action(text):
+CTX_FILE = os.path.join(os.path.expanduser("~"), ".local/share/jarvis/context.json")
+
+
+def _ctx_load():
+    try:
+        with open(CTX_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _ctx_save(**kw):
+    d = _ctx_load()
+    d.update(kw)
+    d["ts"] = time.time()
+    try:
+        os.makedirs(os.path.dirname(CTX_FILE), exist_ok=True)
+        with open(CTX_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def _follow_up(text, ctx):
+    """Resolve a command that only makes sense against the one before it."""
+    t = (text or "").strip()
+    prev = (ctx.get("last") or "").strip()
+    if not prev or time.time() - ctx.get("ts", 0) > 1800:
+        return None
+    if re.search("(?:دوس|اضغط|افتح|روح|خش)\\s*(?:على|علي|ل)?\\s*(?:أول|اول|first)", t) and \
+            re.search("نتيجة|رابط|لينك|result|link", t):
+        skip = re.compile("accounts\\.google|policies|/intl/|signout|about/products|"
+                          "support\\.google|mail\\.google|google\\.com/(webhp|preferences)", re.I)
+
+        def _first_link():
+            raw = _browse("links", timeout=45)
+            try:
+                arr = json.loads(raw or "[]")
+            except Exception:
+                arr = []
+            urls = []
+            for item in arr:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    u = str(item[1])
+                    if u.startswith("http"):
+                        urls.append(u)
+            for u in urls:
+                if "/url?q=" in u:
+                    from urllib.parse import parse_qs, urlparse
+                    qs = parse_qs(urlparse(u).query).get("q")
+                    if qs and qs[0].startswith("http"):
+                        return qs[0]
+            for u in urls:
+                if not skip.search(u) and "google.com" not in u:
+                    return u
+            return ""
+
+        url = _first_link()
+        if not url:
+            q = ""
+            mm = re.search("(?:ابحث|دور)\\s*(?:عن|على)?\\s*(.+)", prev)
+            if mm:
+                q = clean_query(mm.group(1))
+            if q:
+                from urllib.parse import quote_plus
+                _browse("open", "https://www.google.com/search?q=" + quote_plus(q), timeout=60)
+                url = _first_link()
+        if not url:
+            return "مفيش لينكات في الصفحة الحالية."
+        _browse("open", url, timeout=60)
+        return "فتحت أول نتيجة."
+    if re.match("^(?:كمّل|كمل|كملي|زود|تاني|تانى|برضه|برضو|وكمان|كمان|وبعدين|بعدين)", t):
+        again = execute_action(prev, _no_follow=True)
+        if again:
+            return again
+    return None
+
+
+def execute_action(text, _no_follow=False):
+    if not _no_follow:
+        _r = _follow_up(text, _ctx_load())
+        if _r:
+            return _r
+        _ctx_save(last=(text or "").strip())
+    _set = settings_ctl(text)
+    if _set:
+        return _set
     if POWER:
         _rem = try_reminder(text)
         if _rem:
