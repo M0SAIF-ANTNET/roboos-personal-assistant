@@ -1,0 +1,145 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""RoboOS video: an Arabic brief becomes a rendered manim clip.
+
+--parts N renders N scenes and joins them into one file.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+PROJ = os.path.join(HOME, "Work/Tools/manim-projects")
+MANIM = os.path.join(HOME, ".local/bin/manim")
+OLLAMA = "http://localhost:11434/api/generate"
+MODEL = os.environ.get("ROBOOS_CODE_MODEL", "qwen2.5-coder:7b")
+LOG = "/tmp/jarvis-video.log"
+
+
+def log(msg):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg) + "\n")
+    except OSError:
+        pass
+
+
+def ask(prompt, timeout=420):
+    body = json.dumps({"model": MODEL, "prompt": prompt, "stream": False,
+                       "options": {"temperature": 0.2}}).encode()
+    req = urllib.request.Request(OLLAMA, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode()).get("response", "")
+
+
+PROMPT = """Write Manim Community scenes in Python for this brief:
+%s
+
+Rules:
+- from manim import *
+- exactly %d classes named Scene1, Scene2 ... Scene%d, in order, each a separate idea of the brief.
+- Each scene 10 to 18 seconds: several animations, not one.
+- Any Arabic text must use Text("...", font="Noto Sans Arabic"); never Tex or MathTex.
+- Only these mobjects exist: Text, Circle, Square, Rectangle, Line, Arrow, Dot, Axes, NumberPlane,
+  FunctionGraph, VGroup, SurroundingRectangle, Brace. There is NO Parabola class:
+  draw curves with axes.plot(lambda x: x**2, color=BLUE).
+- Keep every text inside the frame: .to_edge(UP, buff=0.6) or .to_corner(UL, buff=0.6).
+- No external files, no network, no LaTeX.
+- Return ONLY python code, no markdown fences, no explanation."""
+
+
+def clean_code(raw):
+    code = raw.strip()
+    m = re.search(r"```(?:python)?\s*(.*?)```", code, re.S)
+    if m:
+        code = m.group(1).strip()
+    i = code.find("from manim")
+    if i > 0:
+        code = code[i:]
+    return code
+
+
+def render(path, name):
+    r = subprocess.run([MANIM, "-ql", path, name], cwd=PROJ,
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        return None, (r.stderr or r.stdout or "")[-1500:]
+    for root, _d, files in os.walk(os.path.join(PROJ, "media")):
+        if name + ".mp4" in files and root.endswith("480p15"):
+            return os.path.join(root, name + ".mp4"), ""
+    return None, "no output file"
+
+
+def join(clips, out):
+    lst = out + ".txt"
+    with open(lst, "w", encoding="utf-8") as f:
+        for c in clips:
+            f.write("file '%s'\n" % c)
+    r = subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+                        "-c", "copy", out], capture_output=True, text=True, timeout=300)
+    return r.returncode == 0 and os.path.exists(out)
+
+
+def main():
+    args = [a for a in sys.argv[1:]]
+    parts = 1
+    if "--parts" in args:
+        i = args.index("--parts")
+        try:
+            parts = max(1, min(4, int(args[i + 1])))
+        except (IndexError, ValueError):
+            parts = 1
+        del args[i:i + 2]
+    brief = " ".join(args).strip()
+    if not brief:
+        print("usage: roboos-video [--parts N] <brief>")
+        return 2
+    os.makedirs(PROJ, exist_ok=True)
+    slug = "v" + time.strftime("%y%m%d%H%M%S")
+    path = os.path.join(PROJ, slug + ".py")
+    names = ["Scene%d" % (i + 1) for i in range(parts)]
+    last_err = ""
+    for attempt in range(3):
+        p = PROMPT % (brief, parts, parts)
+        if last_err:
+            p += "\n\nThe previous attempt failed with this error, fix it:\n" + last_err[-1200:]
+        code = clean_code(ask(p))
+        if not code:
+            last_err = "empty code"
+            continue
+        try:
+            compile(code, path, "exec")
+        except SyntaxError as e:
+            last_err = "SyntaxError: %s" % e
+            continue
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+        clips = []
+        ok = True
+        for name in names:
+            clip, err = render(path, name)
+            if not clip:
+                last_err = err
+                ok = False
+                break
+            clips.append(clip)
+        if ok:
+            final = clips[0]
+            if len(clips) > 1:
+                joined = os.path.join(PROJ, slug + "-full.mp4")
+                if join(clips, joined):
+                    final = joined
+            subprocess.run([os.path.join(HOME, ".local/bin/roboos-send-file"), final,
+                            "الفيديو: " + brief[:60]], capture_output=True, text=True, timeout=180)
+            print("تم. الفيديو: " + final)
+            return 0
+    print("مقدرتش أطلع الفيديو. آخر خطأ:\n" + last_err[-400:])
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

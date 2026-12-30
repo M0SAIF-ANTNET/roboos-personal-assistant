@@ -1,0 +1,12 @@
+[Unit]
+Description=RoboOS desktop stats panel
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/roboos-stats
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

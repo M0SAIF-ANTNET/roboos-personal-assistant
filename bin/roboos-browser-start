@@ -1,0 +1,14 @@
+#!/bin/bash
+# Start Brave with CDP only if CDP is not already up. Never loop.
+if curl -sf --max-time 3 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then
+  exit 0
+fi
+for d in /tmp/.X11-unix/X*; do
+  [ -e "$d" ] || continue
+  export DISPLAY=":${d##*/X}"
+  break
+done
+for xa in "/run/user/$(id -u)/gdm/Xauthority" "$HOME/.Xauthority"; do
+  [ -f "$xa" ] && export XAUTHORITY="$xa" && break
+done
+exec /snap/bin/brave --remote-debugging-port=9222 --restore-last-session

@@ -18,6 +18,11 @@ Built for Arabic first, because that is where most assistants fall apart: it lis
 | Phone | A Telegram bot: send a command from anywhere, get the answer back, screenshots arrive as photos |
 | Memory | Durable facts in markdown, plus a profile it can answer "what do you know about me" from |
 | Proactive | Wakes every 20 minutes, decides whether anything is worth raising, and picks the right channel for where you are |
+| Long tasks | A job engine: give it a goal in Arabic, it plans the steps with the local model, runs them under a systemd timer, keeps its state on disk so it survives reboots, and messages you when it starts, when a step gets stuck, and when it is done |
+| Email & calendar | Reads unread Gmail and the Google Calendar agenda out of your own logged-in browser, and decides when something is worth interrupting you for |
+| Video | Turns a short brief into a Manim clip: it writes the scene, renders it, and sends you the mp4 |
+| Desktop panel | A quiet stats widget on the desktop: CPU, RAM, GPU, temperature, disk, network, battery health, and a life-progress line |
+| Self-test | One command that checks every service and capability and prints exactly what works and what does not |
 | Power mode | Opt-in: run shell commands by voice, after confirmation, through an allowlist |
 
 ---
@@ -114,7 +119,12 @@ Everything lives in `~/.config/jarvis/jarvis.env`. Nothing is hardcoded, and no 
 | `bin/roboos-proactive` | Proactive check engine |
 | `bin/roboos-browse` | Chrome DevTools Protocol driver, standard library only |
 | `bin/roboos-screend.py`, `bin/roboos-shot.py` | Screen capture helpers |
-| `systemd/` | User units and the proactive timer |
+| `bin/roboos-jobs` | Long-task engine: plans steps, runs them, keeps state on disk |
+| `bin/roboos-video` | Brief to Manim scene to rendered mp4 |
+| `bin/roboos-stats` | Desktop stats panel (PySide6) |
+| `bin/roboos-selftest` | Checks every service and capability, prints a pass/fail table |
+| `bin/roboos-browser-start` | Starts Brave with the DevTools port, only when it is not already up |
+| `systemd/` | User units, the proactive timer, the job runner timer, and the port guard |
 
 ## Requirements
 
@@ -124,6 +134,8 @@ Everything lives in `~/.config/jarvis/jarvis.env`. Nothing is hardcoded, and no 
 - A local [Ollama](https://ollama.com) server with the models you configure
 - `xdotool`, `xclip`, `ffmpeg`, `pactl`, `notify-send`
 - Brave or Chrome for browser automation
+- Optional: an NVIDIA GPU. Ollama detects it and the local models run several times faster; without it everything still works on the CPU, just slower.
+- Optional: `python3-pil` and `scrot` for the desktop panel's GPU/vision helpers, `manim` (install with `pipx install manim`) for video, `clamav` for on-demand malware scans
 
 ## Install
 
@@ -148,6 +160,8 @@ The Vosk Arabic model is not bundled, because it is a large download. Point `ROB
 - **Shell mode is opt-in.** `JARVIS_POWER=0` by default. When it is on, every command passes an allowlist, package installs and downloads are refused, and it asks for spoken confirmation first.
 - **The browser is yours.** It attaches to your own profile over the DevTools port, in its own tab, and leaves your other tabs alone.
 - **Actions verify.** Anything that leaves the machine reports back before the assistant says it is done.
+- **Home stays clean.** Every job step runs inside the scratch directory, and a guard moves anything a step creates at the top level of the home directory into scratch.
+- **Dev database ports stay local.** `roboos-dbguard` drops outside traffic to 6379 and 5433 so Redis and Postgres containers are reachable from the machine only.
 
 ## Limitations
 
@@ -155,6 +169,8 @@ The Vosk Arabic model is not bundled, because it is a large download. Point `ROB
 - The wake word is only as good as the Vosk model you give it; a noisy room needs tuning.
 - One user, one machine, no multi-user accounts.
 - The UI is a single always-on-top window by design: it is a companion, not a desktop environment.
+- Browser reading, email and calendar need the CDP browser running; if it is not up, those features report nothing rather than guessing.
+- Free-form screen control (seeing the desktop and clicking anywhere) is deliberately not shipped: a 3B vision model is not reliable enough to drive a mouse, and a wrong click is worse than no click.
 
 ## Status
 

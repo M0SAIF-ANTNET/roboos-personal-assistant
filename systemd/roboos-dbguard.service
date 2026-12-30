@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep dev database ports off the LAN
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/sbin/iptables -C INPUT -p tcp --dport 6379 ! -i lo -j DROP || /sbin/iptables -I INPUT -p tcp --dport 6379 ! -i lo -j DROP'
+ExecStart=/bin/sh -c '/sbin/iptables -C INPUT -p tcp --dport 5433 ! -i lo -j DROP || /sbin/iptables -I INPUT -p tcp --dport 5433 ! -i lo -j DROP'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

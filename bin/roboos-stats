@@ -1,0 +1,244 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""RoboOS stats: a small always-on-top panel with the numbers he asked for."""
+import datetime
+import os
+import subprocess
+import sys
+
+# Qt needs a display before it loads; find the real one for the desktop session.
+for _n in sorted(os.listdir("/tmp/.X11-unix")):
+    if _n.startswith("X"):
+        os.environ["DISPLAY"] = ":" + _n[1:]
+        break
+for _xa in ("/run/user/%d/gdm/Xauthority" % os.getuid(), os.path.expanduser("~/.Xauthority")):
+    if os.path.exists(_xa):
+        os.environ.setdefault("XAUTHORITY", _xa)
+        break
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
+
+HOME = os.path.expanduser("~")
+_prev = {}
+
+
+def sh(cmd, timeout=6):
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return (p.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def cpu_pct():
+    try:
+        with open("/proc/stat") as f:
+            parts = f.readline().split()[1:]
+        nums = [int(x) for x in parts]
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+    except Exception:
+        return None
+    prev = _prev.get("cpu")
+    _prev["cpu"] = (idle, total)
+    if not prev:
+        return None
+    di, dt = idle - prev[0], total - prev[1]
+    if dt <= 0:
+        return None
+    return max(0.0, min(100.0, 100.0 * (1.0 - di / dt)))
+
+
+def ram():
+    info = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                info[k] = int(v.strip().split()[0])
+    except Exception:
+        return None
+    total = info.get("MemTotal", 0) / 1024.0 / 1024.0
+    avail = info.get("MemAvailable", 0) / 1024.0 / 1024.0
+    if not total:
+        return None
+    return total - avail, total
+
+
+def gpu():
+    out = sh("nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu "
+             "--format=csv,noheader,nounits")
+    if not out or "failed" in out.lower():
+        return None
+    try:
+        u, mu, mt, t = [x.strip() for x in out.splitlines()[0].split(",")]
+        return float(u), float(mu) / 1024.0, float(mt) / 1024.0, int(float(t))
+    except Exception:
+        return None
+
+
+def disk():
+    try:
+        st = os.statvfs(HOME)
+        free = st.f_bavail * st.f_frsize / (1024.0 ** 3)
+        total = st.f_blocks * st.f_frsize / (1024.0 ** 3)
+        return free, total
+    except Exception:
+        return None
+
+
+def temp():
+    best = None
+    try:
+        for zone in sorted(os.listdir("/sys/class/thermal")):
+            if not zone.startswith("thermal_zone"):
+                continue
+            with open("/sys/class/thermal/%s/temp" % zone) as f:
+                v = int(f.read().strip())
+            if v <= 0:
+                continue
+            c = v / 1000.0 if v > 1000 else float(v)
+            if 20 <= c <= 110 and (best is None or c > best):
+                best = c
+    except Exception:
+        pass
+    return best
+
+
+def battery():
+    base = "/sys/class/power_supply"
+    try:
+        for name in os.listdir(base):
+            if not name.startswith("BAT"):
+                continue
+            d = os.path.join(base, name)
+            def val(f):
+                try:
+                    with open(os.path.join(d, f)) as fh:
+                        return float(fh.read().strip())
+                except OSError:
+                    return None
+            full = val("energy_full") or val("charge_full")
+            design = val("energy_full_design") or val("charge_full_design")
+            status = ""
+            try:
+                with open(os.path.join(d, "status")) as fh:
+                    status = fh.read().strip()
+            except OSError:
+                pass
+            if full and design:
+                return 100.0 * full / design, status
+            return None
+    except OSError:
+        pass
+    return None
+
+
+def net():
+    try:
+        with open("/proc/net/dev") as f:
+            lines = f.readlines()[2:]
+    except OSError:
+        return None
+    rx = tx = 0
+    for line in lines:
+        if "lo:" in line:
+            continue
+        parts = line.split()
+        rx += int(parts[1])
+        tx += int(parts[9])
+    prev = _prev.get("net")
+    _prev["net"] = (rx, tx)
+    if not prev:
+        return None
+    dt = 2.0
+    return (rx - prev[0]) / dt / 1024.0, (tx - prev[1]) / dt / 1024.0
+
+
+BIRTH = datetime.date(2006, 2, 1)
+TARGET_YEARS = 72
+
+
+def life():
+    try:
+        end = datetime.date(BIRTH.year + TARGET_YEARS, BIRTH.month, BIRTH.day)
+    except ValueError:
+        end = datetime.date(BIRTH.year + TARGET_YEARS, BIRTH.month, BIRTH.day - 1)
+    today = datetime.date.today()
+    total = (end - BIRTH).days
+    used = (today - BIRTH).days
+    if total <= 0:
+        return None
+    pct = 100.0 * used / total
+    left = (end - today).days / 365.25
+    return pct, left
+
+
+class Panel(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool |
+                            Qt.WindowTransparentForInput)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setStyleSheet("""
+            QWidget { background: rgba(12,14,18,205); border-radius: 14px; }
+            QLabel { color: #e8eef7; font-size: 13px; padding: 1px 2px; }
+        """)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(3)
+        self.lines = {}
+        for key, title in (("cpu", "CPU"), ("ram", "RAM"), ("gpu", "GPU"),
+                           ("temp", "TEMP"), ("disk", "DISK"), ("net", "NET"),
+                           ("bat", "BATTERY"), ("life", "LIFE")):
+            lab = QLabel("%s: …" % title)
+            lab.setFont(QFont("Noto Sans Arabic", 10))
+            lab.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            lay.addWidget(lab)
+            self.lines[key] = lab
+        self.place()
+        self.t = QTimer(self)
+        self.t.timeout.connect(self.refresh)
+        self.t.start(2000)
+        self.refresh()
+
+    def place(self):
+        scr = QApplication.primaryScreen().availableGeometry()
+        self.adjustSize()
+        self.move(scr.right() - self.width() - 18, scr.top() + 18)
+
+    def refresh(self):
+        c = cpu_pct()
+        self.lines["cpu"].setText("CPU: %s" % ("—" if c is None else "%d%%" % c))
+        r = ram()
+        self.lines["ram"].setText("RAM: %s" % ("—" if not r else "%.1f / %.1f GB" % r))
+        g = gpu()
+        if g:
+            self.lines["gpu"].setText("GPU: %d%% · %.1f/%.1f GB · %dC" % (g[0], g[1], g[2], g[3]))
+        else:
+            self.lines["gpu"].setText("GPU: not loaded")
+        t = temp()
+        self.lines["temp"].setText("TEMP: %s" % ("—" if not t else "%d C" % t))
+        d = disk()
+        self.lines["disk"].setText("DISK: %s" % ("—" if not d else "%.0f GB free of %.0f" % d))
+        n = net()
+        self.lines["net"].setText("NET: %s" % ("—" if not n else "down %.0f / up %.0f KB/s" % n))
+        b = battery()
+        self.lines["bat"].setText("BATTERY: %s" % ("—" if not b else "health %d%% (%s)" % (b[0], b[1])))
+        L = life()
+        self.lines["life"].setText("LIFE: %s" % ("—" if not L else "%.1f%% of %dy · %.1fy left" % (L[0], TARGET_YEARS, L[1])))
+        self.adjustSize()
+        self.place()
+
+
+def main():
+    app = QApplication(sys.argv)
+    p = Panel()
+    p.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

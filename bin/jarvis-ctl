@@ -2109,6 +2109,8 @@ def ensure_browser():
 
 
 def _browse(*args, **kw):
+    if not _cdp_ok():
+        ensure_browser()
     env = dict(os.environ)
     env["ROBOOS_CDP_PORT"] = str(CDP_PORT)
     timeout = kw.get("timeout", 60)
@@ -2505,6 +2507,79 @@ def autofill(text=None):
     return msg + "."
 
 
+APPLY_FIELDS_JS = """(() => {
+  const lab = el => {
+    let t = '';
+    if (el.labels && el.labels.length) t = el.labels[0].innerText;
+    if (!t) t = el.getAttribute('aria-label') || el.placeholder || el.name || el.id || '';
+    return (t || '').trim().slice(0, 90);
+  };
+  const els = [...document.querySelectorAll('input,textarea,select')];
+  return JSON.stringify(els.filter(e => {
+    const t = (e.type || '').toLowerCase();
+    if (['hidden','submit','button','reset','file','checkbox','radio'].includes(t)) return false;
+    if (e.disabled) return false;
+    return !e.value;
+  }).slice(0, 25).map(e => ({label: lab(e), type: (e.type || e.tagName).toLowerCase(),
+                              name: e.name || '', req: !!e.required})));
+})()"""
+
+
+def apply_full(text):
+    """Fill a whole application form from his profile, then stop before submit."""
+    prof = profile_json()
+    if not prof:
+        return "مفيش ملف بيانات عندي أشتغل بيه."
+    mm = re.search(r"https?://[^\s]+", text or "")
+    if mm:
+        _browse("open", mm.group(0), timeout=70)
+    page = _browse("text", timeout=60) or ""
+    base = autofill()
+    raw = _browse("eval", APPLY_FIELDS_JS, timeout=40) or "[]"
+    try:
+        fields = json.loads(raw)
+    except Exception:
+        fields = []
+    filled_extra = 0
+    if fields:
+        labels = [f.get("label") or f.get("name") or "" for f in fields]
+        sys_p = ("You fill a job application form for a candidate. You get the candidate profile JSON, "
+                 "the page text, and the list of empty fields. Return ONLY a JSON object mapping each "
+                 "exact field label to the value to type. Use only facts from the profile. If the profile "
+                 "does not support a value, map it to an empty string. For long-answer questions write a "
+                 "short first-person answer grounded in the profile. No markdown.")
+        try:
+            d = _llm_json("PROFILE:\n" + json.dumps(prof, ensure_ascii=False)[:2000] +
+                          "\n\nPAGE:\n" + page[:2000] +
+                          "\n\nEMPTY FIELDS:\n" + json.dumps(labels, ensure_ascii=False),
+                          timeout=200, system=sys_p) or {}
+        except Exception as e:
+            _dbg("apply_full llm failed: %r" % (e,))
+            d = {}
+        pairs = []
+        for f in fields:
+            lab = f.get("label") or f.get("name") or ""
+            val = str(d.get(lab) or "").strip() if isinstance(d, dict) else ""
+            if lab and val:
+                pairs.append([[lab], val])
+        if pairs:
+            out = _browse("filljson", json.dumps(pairs, ensure_ascii=False), timeout=90) or ""
+            filled_extra = len([x for x in out.split() if x.startswith("ok:")])
+    left = []
+    raw2 = _browse("eval", APPLY_FIELDS_JS, timeout=40) or "[]"
+    try:
+        left = [f.get("label") or f.get("name") for f in json.loads(raw2)]
+    except Exception:
+        left = []
+    msg = base
+    if filled_extra:
+        msg += " وكملت " + str(filled_extra) + " خانة تانية من بياناتك."
+    if left:
+        msg += "\nفاضل: " + "، ".join(str(x) for x in left[:6] if x)
+    msg += "\nمش هبعت الفورم لوحدي — راجعه وقولي أبعت."
+    return msg
+
+
 def apply_prep(text):
     """Read an opportunity, compare it with his profile, and draft an answer."""
     prof = profile_json()
@@ -2726,7 +2801,8 @@ def quick_file(text):
     if not re.search("اعمل|اعملي|انشئ|انشي|create|ضيف", t, re.I):
         return None
     home = os.path.expanduser("~")
-    base, label = home, "الهوم"
+    _dt = os.path.join(home, "Desktop")
+    base, label = (_dt, "الديسكتوب") if os.path.isdir(_dt) else (os.path.expanduser("~/.local/share/jarvis/scratch"), "السكراتش")
     if re.search("ديسكتوب|desktop", t, re.I):
         base, label = os.path.join(home, "Desktop"), "الديسكتوب"
     elif re.search("مستندات|documents", t, re.I):
@@ -2761,6 +2837,17 @@ def execute_action(text, _no_follow=False):
         if _r:
             return _r
         _ctx_save(last=(text or "").strip())
+    if re.search("مهمة طويلة|تاسك طويل|شغل طويل|مهمة كبيرة", text or "", re.I):
+        _goal = re.sub(r"^(اعمل|ابدأ|ابدا|شغل|خد)\s+", "", (text or "").strip())
+        try:
+            _r = subprocess.run([os.path.expanduser("~/.local/bin/roboos-jobs"), "add", _goal],
+                                capture_output=True, text=True, timeout=240)
+            _jid = ((_r.stdout or "").strip().splitlines() or [""])[-1].strip()
+        except Exception:
+            _jid = ""
+        if _jid.startswith("j"):
+            return "تمام، بدأت مهمة طويلة (%s). هبعتلك أول ما تبدأ، ولو وقفت في خطوة، ولو خلصت." % _jid
+        return "مش عرفت أفكك المهمة دي لخطوات. وصفها أبسط وأنا أعيد."
     if re.search(r"\bpdf\b", text or "", re.I):
         return make_pdf(text)
     if re.search("جيت هاب|github", text or "", re.I) and CODE_WORDS.search(text or ""):
@@ -2776,7 +2863,9 @@ def execute_action(text, _no_follow=False):
         return _qf
     if re.search("البطارية|بطارية|battery|الشاحن", text or "", re.I):
         return battery_status()
-    if re.search("قدم على|حلل الفرصة|الفرصة دي|الوظيفة دي|جهزلي اجابة|apply for", text or "", re.I):
+    if re.search("املا الابلكيشن|املأ الابلكيشن|قدم على|حلل الفرصة|الفرصة دي|الوظيفة دي|جهزلي اجابة|apply for", text or "", re.I):
+        if re.search("املا|املأ|fill", text or "", re.I):
+            return apply_full(text)
         return apply_prep(text)
     if re.search("املا بياناتي|املأ بياناتي|بياناتي الاساسية|املا الفورم ببياناتي|fill my details", text or "", re.I):
         return autofill(text)

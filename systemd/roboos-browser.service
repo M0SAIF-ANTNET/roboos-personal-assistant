@@ -4,11 +4,10 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-Environment=DISPLAY=:1
-Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
 Environment=HOME=/home/shon
-ExecStart=/snap/bin/brave --remote-debugging-port=9222 --restore-last-session
-Restart=no
+ExecStart=%h/.local/bin/roboos-browser-start
+Restart=on-failure
+RestartSec=10
 KillMode=process
 
 [Install]

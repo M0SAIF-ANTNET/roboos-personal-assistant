@@ -1,0 +1,315 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""RoboOS job engine: long, boring tasks that keep going across hours and reboots.
+
+State lives in ~/.local/share/jarvis/jobs/<id>.json, so a job resumes after a
+crash or a reboot. A systemd timer calls `run` every few minutes; each run
+executes steps until its time budget is spent, then saves and exits.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(HOME, ".local/share/jarvis")
+JOBS = os.path.join(DATA, "jobs")
+SCRATCH = os.path.join(DATA, "scratch")
+ENV = os.path.join(HOME, ".config/jarvis/jarvis.env")
+STATE = os.path.join(DATA, "proactive.json")
+LOG = "/tmp/jarvis-jobs.log"
+OLLAMA = "http://localhost:11434/api/generate"
+MODEL = os.environ.get("ROBOOS_PLAN_MODEL", "qwen2.5-coder:7b")
+MODEL_FALLBACK = "qwen2.5:3b"
+
+
+def log(msg):
+    try:
+        os.makedirs(JOBS, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg) + "\n")
+    except OSError:
+        pass
+
+
+def env_val(key):
+    try:
+        with open(ENV, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return os.environ.get(key, "")
+
+
+def chat_id():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return str(json.load(f).get("chat") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def send_tg(text):
+    tok, chat = env_val("ROBOOS_TG_TOKEN"), chat_id()
+    if not tok or not chat:
+        log("no telegram credentials")
+        return False
+    data = json.dumps({"chat_id": chat, "text": text[:4000]}).encode()
+    req = urllib.request.Request("https://api.telegram.org/bot%s/sendMessage" % tok, data=data,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return bool(json.loads(r.read().decode()).get("ok"))
+    except Exception as e:
+        log("send failed %r" % (e,))
+        return False
+
+
+def home_snapshot():
+    try:
+        return set(os.listdir(HOME))
+    except OSError:
+        return set()
+
+
+def home_guard(before):
+    """His rule: nothing new ever appears in the home directory.
+
+    Anything a step created at the top level of ~ is moved into scratch.
+    """
+    after = home_snapshot()
+    new = after - before
+    if not new:
+        return before
+    dest = os.path.join(SCRATCH, "relocated-" + time.strftime("%y%m%d%H%M%S"))
+    try:
+        os.makedirs(dest, exist_ok=True)
+    except OSError:
+        return after
+    for name in new:
+        src = os.path.join(HOME, name)
+        try:
+            os.replace(src, os.path.join(dest, name))
+            log("home guard moved %s -> %s" % (src, dest))
+        except OSError:
+            pass
+    return home_snapshot()
+
+
+def run_shell(cmd, timeout=180):
+    try:
+        os.makedirs(SCRATCH, exist_ok=True)
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=timeout, cwd=SCRATCH)
+        return p.returncode, (p.stdout or "")[-2000:], (p.stderr or "")[-1000:]
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %ss" % timeout
+    except Exception as e:
+        return 1, "", repr(e)
+
+
+def plan_steps(goal, max_steps=12):
+    """Ask the local model for a small ordered plan. Returns [] if it fails."""
+    prompt = (
+        "You are planning shell work on Ubuntu. Goal: %s\n"
+        "Return ONLY a JSON array, max %d items. Each item: "
+        '{"desc": "short Arabic description", "cmd": "shell command"}.\n'
+        "Rules: commands must be non-interactive, safe, idempotent, and run inside "
+        "the working directory ~/.local/share/jarvis/scratch, so use relative paths only. "
+        "Never use ~ or absolute paths and never create anything in the home directory. "
+        "No sudo. No rm -rf. If the goal needs no shell (just reporting), use "
+        '"cmd": "echo done". Do not wrap in markdown.'
+    ) % (goal, max_steps)
+    body = json.dumps({"model": MODEL, "prompt": prompt, "stream": False,
+                       "options": {"temperature": 0.2}}).encode()
+    try:
+        req = urllib.request.Request(OLLAMA, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            raw = json.loads(r.read().decode()).get("response", "")
+    except Exception as e:
+        log("plan failed with %s: %r" % (MODEL, e))
+        if MODEL != MODEL_FALLBACK:
+            try:
+                body2 = json.dumps({"model": MODEL_FALLBACK, "prompt": prompt, "stream": False,
+                                    "options": {"temperature": 0.2}}).encode()
+                req2 = urllib.request.Request(OLLAMA, data=body2, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req2, timeout=180) as r2:
+                    raw = json.loads(r2.read().decode()).get("response", "")
+            except Exception as e2:
+                log("fallback plan failed %r" % (e2,))
+                return []
+        else:
+            return []
+    m = re.search(r"\[.*\]", raw, re.S)
+    if not m:
+        return []
+    try:
+        steps = json.loads(m.group(0))
+    except ValueError:
+        return []
+    out = []
+    for s in steps[:max_steps]:
+        if isinstance(s, dict) and s.get("cmd"):
+            out.append({"desc": str(s.get("desc") or s["cmd"])[:120],
+                        "cmd": str(s["cmd"]), "tries": 0, "status": "pending"})
+    return out
+
+
+def new_id():
+    return "j" + time.strftime("%y%m%d%H%M%S")
+
+
+def job_path(jid):
+    return os.path.join(JOBS, jid + ".json")
+
+
+def load_job(jid):
+    with open(job_path(jid), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_job(job):
+    os.makedirs(JOBS, exist_ok=True)
+    job["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    tmp = job_path(job["id"]) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(job, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, job_path(job["id"]))
+
+
+def all_jobs():
+    os.makedirs(JOBS, exist_ok=True)
+    out = []
+    for name in sorted(os.listdir(JOBS)):
+        if name.endswith(".json"):
+            try:
+                out.append(load_job(name[:-5]))
+            except (OSError, ValueError):
+                pass
+    return out
+
+
+def cmd_add(argv):
+    goal = " ".join(argv).strip()
+    if not goal:
+        print("usage: roboos-jobs add <goal>")
+        return 2
+    steps = plan_steps(goal)
+    if not steps:
+        print("PLAN_FAILED")
+        return 1
+    job = {"id": new_id(), "goal": goal, "status": "active", "cursor": 0,
+           "created": time.strftime("%Y-%m-%d %H:%M:%S"), "steps": steps, "log": []}
+    save_job(job)
+    send_tg("مهمة جديدة بدأت: %s\nعدد الخطوات: %d" % (goal, len(steps)))
+    print(job["id"])
+    return 0
+
+
+def cmd_list(_argv):
+    jobs = all_jobs()
+    if not jobs:
+        print("لا توجد مهام.")
+        return 0
+    for j in jobs:
+        done = sum(1 for s in j["steps"] if s.get("status") == "done")
+        print("%s  %-7s %d/%d  %s" % (j["id"], j["status"], done, len(j["steps"]), j["goal"][:60]))
+    return 0
+
+
+def cmd_show(argv):
+    if not argv:
+        return 2
+    j = load_job(argv[0])
+    print(json.dumps(j, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_cancel(argv):
+    if not argv:
+        return 2
+    j = load_job(argv[0])
+    j["status"] = "canceled"
+    save_job(j)
+    print("canceled " + j["id"])
+    return 0
+
+
+def run_job(job, deadline):
+    started = False
+    before = home_snapshot()
+    for i in range(job["cursor"], len(job["steps"])):
+        step = job["steps"][i]
+        if step.get("status") == "done":
+            job["cursor"] = i + 1
+            continue
+        if time.time() > deadline:
+            save_job(job)
+            return False
+        if not started:
+            started = True
+            send_tg("شغال على: %s" % job["goal"][:120])
+        rc, out, err = run_shell(step["cmd"], timeout=min(180, max(20, int(deadline - time.time()))))
+        step["tries"] = int(step.get("tries", 0)) + 1
+        job["log"].append({"t": time.strftime("%H:%M:%S"), "desc": step.get("desc"),
+                           "rc": rc, "out": out[-400:], "err": err[-200:]})
+        job["log"] = job["log"][-60:]
+        before = home_guard(before)
+        if rc == 0:
+            step["status"] = "done"
+            job["cursor"] = i + 1
+            save_job(job)
+            continue
+        if step["tries"] >= 3:
+            step["status"] = "failed"
+            job["status"] = "blocked"
+            save_job(job)
+            send_tg("وقفت في: %s\nالخطوة: %s\nالخطأ: %s" %
+                    (job["goal"][:100], step.get("desc"), (err or out)[-300:]))
+            return False
+        save_job(job)
+        time.sleep(5)
+        return False
+    job["status"] = "done"
+    save_job(job)
+    send_tg("خلصت: %s" % job["goal"][:120])
+    return True
+
+
+def cmd_run(argv):
+    budget = 240
+    for a in argv:
+        if a.startswith("--max-seconds="):
+            budget = int(a.split("=", 1)[1])
+    deadline = time.time() + budget
+    active = [j for j in all_jobs() if j.get("status") == "active"]
+    if not active:
+        return 0
+    for job in active:
+        if time.time() > deadline:
+            break
+        run_job(job, deadline)
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    table = {"add": cmd_add, "run": cmd_run, "list": cmd_list,
+             "show": cmd_show, "cancel": cmd_cancel}
+    fn = table.get(cmd)
+    if not fn:
+        print("unknown command: " + cmd)
+        return 2
+    return fn(rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

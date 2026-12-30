@@ -1,0 +1,5 @@
+[Unit]
+Description=RoboOS job runner (long tasks)
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/roboos-jobs run --max-seconds=240

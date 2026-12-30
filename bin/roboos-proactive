@@ -20,6 +20,7 @@ ENV_FILE = os.path.join(HOME, ".config/jarvis/jarvis.env")
 
 MAX_PER_DAY = 4
 QUIET_FROM, QUIET_TO = 23, 8
+BRIEF_FROM, BRIEF_TO = 8, 11
 REPEAT_HOURS = 20
 
 
@@ -127,12 +128,10 @@ def at_laptop():
     return True
 
 
-def calendar_upcoming():
+def _calendar_upcoming_now():
+    browse(["open", "https://calendar.google.com/calendar/u/0/r/agenda"], timeout=70)
+    time.sleep(4)
     txt = browse(["eval", CAL_JS], timeout=40)
-    if not txt or "calendar" not in txt.lower():
-        browse(["open", "https://calendar.google.com/calendar/u/0/r/agenda"], timeout=70)
-        time.sleep(4)
-        txt = browse(["eval", CAL_JS], timeout=40)
     if not txt:
         return []
     lines = [l.strip() for l in txt.splitlines() if l.strip()]
@@ -200,6 +199,159 @@ def discover_chat(env):
     return None
 
 
+MAIL_JS = """(() => {
+  const rows = [...document.querySelectorAll('tr.zA')];
+  const un = rows.filter(r => r.classList.contains('zE'));
+  const out = un.slice(0, 8).map(r => {
+    const f = r.querySelector('.yW span') || r.querySelector('.yX span');
+    const s = r.querySelector('.y6 span');
+    return [((f && f.innerText) || '').trim().slice(0, 40),
+            ((s && s.innerText) || '').trim().slice(0, 90)];
+  });
+  return JSON.stringify(out);
+})()"""
+
+
+_CACHE = {}
+CACHE_TTL = 20 * 60
+
+
+def _cached(key, fn):
+    hit = _CACHE.get(key)
+    if hit and (time.time() - hit[0]) < CACHE_TTL:
+        return hit[1]
+    val = fn()
+    _CACHE[key] = (time.time(), val)
+    return val
+
+
+def _email_unread_now():
+    """Unread Gmail rows as (sender, subject), using his logged-in Brave."""
+    browse(["open", "https://mail.google.com/mail/u/0/#inbox"], timeout=90)
+    rows = []
+    for _ in range(8):
+        time.sleep(4)
+        txt = browse(["eval", MAIL_JS], timeout=40)
+        if txt:
+            try:
+                rows = json.loads(txt)
+            except ValueError:
+                rows = []
+        if rows:
+            break
+    if not rows:
+        txt = browse(["eval", MAIL_JS], timeout=40)
+        try:
+            rows = json.loads(txt) if txt else []
+        except ValueError:
+            rows = []
+    return [(str(a), str(b)) for a, b in rows if (a or b)]
+
+
+def email_unread():
+    return _cached("mail", _email_unread_now)
+
+
+def calendar_upcoming():
+    return _cached("cal", _calendar_upcoming_now)
+
+
+def email_candidate():
+    rows = email_unread()
+    if len(rows) < 2:
+        return []
+    today = time.strftime("%Y-%m-%d")
+    body = "عندك %d إيميل مش مقروء.\n" % len(rows)
+    for sender, subj in rows[:3]:
+        body += "- %s: %s\n" % (sender or "؟", subj or "بدون عنوان")
+    return [("mail:" + today + ":" + str(len(rows) // 3), body.strip())]
+
+
+def morning_brief():
+    hour = time.localtime().tm_hour
+    if not (BRIEF_FROM <= hour <= BRIEF_TO):
+        return []
+    today = time.strftime("%Y-%m-%d")
+    evs = calendar_upcoming()
+    rows = email_unread()
+    tasks = [t for t in load_json(TASKS, []) if t.get("status") != "done"]
+    parts = ["صباح الخير. ملخص اليوم:"]
+    if evs:
+        parts.append("مواعيد: " + "، ".join("%s %s" % (w, t) for w, t in evs[:4]))
+    else:
+        parts.append("مفيش مواعيد في الكالندر.")
+    if rows:
+        parts.append("إيميلات مش مقروءة: %d، أهمهم %s" % (len(rows), rows[0][1] or rows[0][0]))
+    if tasks:
+        parts.append("مهام مفتوحة: %d" % len(tasks))
+    return [("brief:" + today, "\n".join(parts))]
+
+
+OLLAMA = "http://localhost:11434/api/generate"
+GAP_MODEL = "qwen2.5:3b"
+
+
+def llm(prompt, timeout=180):
+    body = json.dumps({"model": GAP_MODEL, "prompt": prompt, "stream": False,
+                       "options": {"temperature": 0.3}}).encode()
+    try:
+        req = urllib.request.Request(OLLAMA, data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode()).get("response", "")
+    except Exception as e:
+        log("llm failed: %r" % (e,))
+        return ""
+
+
+def gap_scan():
+    """Twice a day: ask the model what is missing or at risk, and say it plainly."""
+    hour = time.localtime().tm_hour
+    if hour not in (10, 19):
+        return []
+    today = time.strftime("%Y-%m-%d")
+    evs = calendar_upcoming()
+    rows = email_unread()
+    tasks = [t for t in load_json(TASKS, []) if t.get("status") != "done"]
+    jobs = []
+    try:
+        jd = os.path.join(HOME, ".local/share/jarvis/jobs")
+        for n in sorted(os.listdir(jd)):
+            if n.endswith(".json"):
+                j = load_json(os.path.join(jd, n), {})
+                if j.get("status") == "active":
+                    jobs.append(j.get("goal", "")[:80])
+    except OSError:
+        pass
+    ctx = "التاريخ: %s\n" % today
+    ctx += "مواعيد: " + ("، ".join("%s %s" % (w, t) for w, t in evs[:6]) or "لا شيء") + "\n"
+    ctx += "إيميلات مش مقروءة: %d\n" % len(rows)
+    for a, b in rows[:6]:
+        ctx += "  - %s: %s\n" % (a, b)
+    ctx += "مهام مفتوحة: " + ("، ".join(str(t.get("text", ""))[:60] for t in tasks[:8]) or "لا شيء") + "\n"
+    ctx += "مهام شغالة دلوقتي: " + ("، ".join(jobs) or "لا شيء") + "\n"
+    prompt = (
+        "أنت مساعد شخصي. عندك المعلومات دي عن يوم محمد:\n%s\n"
+        "اكتب من 0 لـ3 أسطر قصيرة بالعربي المصري عن حاجات ناقصة أو في خطر "
+        "(موعد محتاج تحضير، إيميل مهم محتاج رد، مهمة مفتوحة من غير خطوة، تعارض في الوقت). "
+        "كل سطر يبدأ بفعل عملي. لو مفيش حاجة تستاهل، اكتب [] وبس. "
+        "ممنوع أي كلام عام أو نصايح. JSON array من strings وبس."
+    ) % ctx
+    raw = llm(prompt)
+    m = re.search(r"\[.*?\]", raw, re.S)
+    if not m:
+        return []
+    try:
+        items = json.loads(m.group(0))
+    except ValueError:
+        return []
+    lines = [str(x).strip() for x in items if str(x).strip()][:3]
+    if not lines:
+        return []
+    body = "محتاج تركيز:\n" + "\n".join("- " + l for l in lines)
+    return [("gap:" + today + ":" + str(hour), body)]
+
+
 def main():
     env = load_env()
     st = load_state()
@@ -223,7 +375,7 @@ def main():
     if st.get("count", 0) >= MAX_PER_DAY and not dry:
         log("daily limit reached")
         return
-    cands = calendar_soon() + task_candidates()
+    cands = morning_brief() + gap_scan() + calendar_soon() + email_candidate() + task_candidates()
     sent = st.get("sent", {})
     now = time.time()
     for key, msg in cands:

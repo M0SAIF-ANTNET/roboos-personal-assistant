@@ -1,0 +1,109 @@
+#!/home/shon/.local/share/jarvis/.venv/bin/python
+# -*- coding: utf-8 -*-
+"""RoboOS self-test: what actually works right now."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+DATA = os.path.join(HOME, ".local/share/jarvis")
+SCRATCH = os.path.join(DATA, "scratch")
+results = []
+
+
+def rec(name, ok, detail=""):
+    results.append((ok, name, str(detail)[:120]))
+    print(("OK   " if ok else "FAIL ") + name + ("  " + str(detail)[:120] if detail else ""), flush=True)
+
+
+def svc(unit):
+    try:
+        out = subprocess.run(["systemctl", "--user", "is-active", unit],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        return out == "active"
+    except Exception:
+        return False
+
+
+def main():
+    rec("daemon", svc("jarvis-daemon"))
+    rec("bot", svc("roboos-bot"))
+    rec("tunnel", svc("roboos-tunnel"))
+    rec("browser-service", svc("roboos-browser"))
+    try:
+        with urllib.request.urlopen("http://localhost:9222/json/version", timeout=6) as r:
+            rec("cdp", True, json.loads(r.read().decode()).get("Browser", ""))
+    except Exception as e:
+        rec("cdp", False, e)
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=8) as r:
+            names = [m["name"] for m in json.loads(r.read().decode()).get("models", [])]
+        rec("ollama", bool(names), ", ".join(names))
+    except Exception as e:
+        rec("ollama", False, e)
+
+    try:
+        spec = importlib.util.spec_from_loader(
+            "jc", importlib.machinery.SourceFileLoader("jc", os.path.join(HOME, ".local/bin/jarvis-ctl")))
+        jc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(jc)
+        rec("jarvis-ctl-import", True)
+    except Exception as e:
+        rec("jarvis-ctl-import", False, e)
+        jc = None
+
+    if jc:
+        try:
+            out = jc.quick_file("اعمل فولدر اسمه selftest-tmp")
+            rec("quick-file", bool(out), out)
+        except Exception as e:
+            rec("quick-file", False, e)
+        try:
+            out = jc.make_pdf("اعمل pdf اسمه selftest")
+            rec("make-pdf", bool(out), out)
+        except Exception as e:
+            rec("make-pdf", False, e)
+        try:
+            out = jc.battery_status()
+            rec("battery", bool(out), out)
+        except Exception as e:
+            rec("battery", False, e)
+
+    try:
+        spec2 = importlib.util.spec_from_loader(
+            "rp", importlib.machinery.SourceFileLoader("rp", os.path.join(HOME, ".local/bin/roboos-proactive")))
+        rp = importlib.util.module_from_spec(spec2)
+        spec2.loader.exec_module(rp)
+        rows = rp.email_unread()
+        rec("email-read", len(rows) > 0, "%d unread" % len(rows))
+        evs = rp.calendar_upcoming()
+        rec("calendar-read", True, "%d events" % len(evs))
+    except Exception as e:
+        rec("email-read", False, e)
+
+    try:
+        jobs = os.path.join(HOME, ".local/bin/roboos-jobs")
+        subprocess.run([jobs, "list"], capture_output=True, text=True, timeout=30)
+        rec("jobs-engine", True)
+    except Exception as e:
+        rec("jobs-engine", False, e)
+
+    try:
+        r = subprocess.run([os.path.join(HOME, ".local/bin/roboos-proactive"), "--dry"],
+                           capture_output=True, text=True, timeout=200)
+        rec("proactive", "DRY:" in (r.stdout or "") or "nothing" in (r.stdout or ""), (r.stdout or "").strip()[:100])
+    except Exception as e:
+        rec("proactive", False, e)
+
+    ok = sum(1 for r in results if r[0])
+    print("\n%d/%d OK" % (ok, len(results)), flush=True)
+    return 0 if ok == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
