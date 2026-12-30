@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install RoboOS user-level: scripts to ~/.local/bin, units to ~/.config/systemd/user.
+# Install Slate Assistant user-level: scripts to ~/.local/bin, units to ~/.config/systemd/user.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bin="${HOME}/.local/bin"
