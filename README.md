@@ -1,10 +1,12 @@
-# RoboOS Personal Assistant
+# Slate Assistant
 
 A personal assistant that lives on your own Linux laptop. You say a wake word, speak in Arabic or English, and it answers out loud and does the thing: opens the app, searches the web, drives your browser, takes the screenshot, changes the setting, sends the Telegram message, sets the reminder.
 
 No cloud account sits behind it. Speech recognition runs locally, the language model is a local Ollama model, and the assistant's memory is a markdown file on the disk. The only network calls are the ones you ask for.
 
 Built for Arabic first, because that is where most assistants fall apart: it listens in Arabic, answers in Arabic, and switches to an English voice mid-sentence when the reply contains English words.
+
+> The project is called Slate Assistant. The script and unit file names keep their earlier `roboos-` prefix (`bin/roboos-bot`, `systemd/roboos-wake.service`, `ROBOOS_TG_TOKEN`), because renaming them would break existing installs and the environment file you already have.
 
 ---
 
@@ -105,6 +107,8 @@ Everything lives in `~/.config/jarvis/jarvis.env`. Nothing is hardcoded, and no 
 | `ROBOOS_TG_TOKEN` | Telegram bot token from @BotFather |
 | `ROBOOS_VOSK` | Path to the Vosk Arabic model directory |
 
+`ROBOOS_*` names are kept from earlier versions so an existing `jarvis.env` keeps working.
+
 ## Components
 
 | File | Role |
@@ -140,8 +144,8 @@ Everything lives in `~/.config/jarvis/jarvis.env`. Nothing is hardcoded, and no 
 ## Install
 
 ```bash
-git clone https://github.com/M0SAIF-ANTNET/roboos-personal-assistant.git
-cd roboos-personal-assistant
+git clone https://github.com/M0SAIF-ANTNET/slate-assistant.git
+cd slate-assistant
 ./install.sh
 cp config/jarvis.env.example ~/.config/jarvis/jarvis.env
 $EDITOR ~/.config/jarvis/jarvis.env
