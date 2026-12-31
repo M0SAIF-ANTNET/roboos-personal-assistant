@@ -6,7 +6,6 @@ No cloud account sits behind it. Speech recognition runs locally, the language m
 
 Built for Arabic first, because that is where most assistants fall apart: it listens in Arabic, answers in Arabic, and switches to an English voice mid-sentence when the reply contains English words.
 
-> The project is called Slate Assistant. The script and unit file names keep their earlier `slate-` prefix (`bin/slate-bot`, `systemd/slate-wake.service`, `SLATE_TG_TOKEN`), because renaming them would break existing installs and the environment file you already have.
 
 ---
 
