@@ -23,7 +23,7 @@ def env_val(key):
 
 
 def chat_id():
-    c = env_val("ROBOOS_TG_CHAT")
+    c = env_val("SLATE_TG_CHAT")
     if c:
         return c
     try:
@@ -35,11 +35,11 @@ def chat_id():
 
 def main():
     if len(sys.argv) < 2:
-        print("usage: roboos-send-file <path> [caption]")
+        print("usage: slate-send-file <path> [caption]")
         return 2
     path = os.path.abspath(os.path.expanduser(sys.argv[1]))
     caption = sys.argv[2] if len(sys.argv) > 2 else ""
-    tok, chat = env_val("ROBOOS_TG_TOKEN"), chat_id()
+    tok, chat = env_val("SLATE_TG_TOKEN"), chat_id()
     if not tok or not chat:
         print("NO_CREDENTIALS")
         return 1
@@ -49,7 +49,7 @@ def main():
     ext = os.path.splitext(path)[1].lower()
     method = "sendPhoto" if ext in (".jpg", ".jpeg", ".png") else "sendDocument"
     field = "photo" if method == "sendPhoto" else "document"
-    boundary = "----roboos" + str(os.getpid())
+    boundary = "----slate" + str(os.getpid())
     body = b""
     for k, v in (("chat_id", chat), ("caption", caption)):
         if v:

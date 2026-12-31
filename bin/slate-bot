@@ -1,6 +1,6 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
 # -*- coding: utf-8 -*-
-"""RoboOS Telegram bot: talk to the laptop assistant from the phone."""
+"""Slate Assistant Telegram bot: talk to the laptop assistant from the phone."""
 import json
 import os
 import re
@@ -27,11 +27,11 @@ def token():
     try:
         with open(ENV_FILE, encoding="utf-8") as f:
             for line in f:
-                if line.startswith("ROBOOS_TG_TOKEN="):
+                if line.startswith("SLATE_TG_TOKEN="):
                     return line.split("=", 1)[1].strip()
     except OSError:
         pass
-    return os.environ.get("ROBOOS_TG_TOKEN", "")
+    return os.environ.get("SLATE_TG_TOKEN", "")
 
 
 def api(tok, method, params, timeout=60):
@@ -68,7 +68,7 @@ def load_ctl():
 
 
 def send_photo(tok, chat, path, caption):
-    boundary = "----roboos7f3a"
+    boundary = "----slate7f3a"
     try:
         with open(path, "rb") as f:
             blob = f.read()

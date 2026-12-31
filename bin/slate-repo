@@ -17,7 +17,7 @@ def sh(cmd, cwd=None, timeout=120):
 
 def main():
     if len(sys.argv) < 2:
-        print("usage: roboos-repo <name> [private|public]")
+        print("usage: slate-repo <name> [private|public]")
         return 2
     name = sys.argv[1].strip()
     vis = sys.argv[2] if len(sys.argv) > 2 else "private"
@@ -28,7 +28,7 @@ def main():
     if rc == 0:
         print("EXISTS " + name)
         return 1
-    rc, out = sh("gh repo create %s/%s %s --description 'RoboOS scaffold' --clone" % (OWNER, name, flag), cwd=work)
+    rc, out = sh("gh repo create %s/%s %s --description 'Slate Assistant scaffold' --clone" % (OWNER, name, flag), cwd=work)
     if rc != 0:
         print("CREATE_FAILED " + out.strip()[:300])
         return 1
@@ -36,11 +36,11 @@ def main():
     demo = os.path.join(repo, "demo")
     os.makedirs(demo, exist_ok=True)
     with open(os.path.join(demo, "hello.py"), "w", encoding="utf-8") as f:
-        f.write('print("hello from RoboOS")\n')
+        f.write('print("hello from Slate Assistant")\n')
     with open(os.path.join(demo, "notes.md"), "w", encoding="utf-8") as f:
-        f.write("# demo\n\ncreated by RoboOS on " + time.strftime("%Y-%m-%d %H:%M") + "\n")
+        f.write("# demo\n\ncreated by Slate Assistant on " + time.strftime("%Y-%m-%d %H:%M") + "\n")
     with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as f:
-        f.write("# " + name + "\n\nScaffolded by RoboOS.\n")
+        f.write("# " + name + "\n\nScaffolded by Slate Assistant.\n")
     sh("git checkout -q -b main", cwd=repo)
     for cmd in ("git add -A",
                 "git -c user.name=M0SAIF-ANTNET -c user.email=eng.mohamedsaifelnasr@gmail.com commit -m 'Initial scaffold'",

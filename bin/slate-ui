@@ -12,16 +12,16 @@ if [ -z "$XAUTHORITY" ]; then
   done
 fi
 export QT_QPA_PLATFORM=xcb
-if pgrep -f "bin/roboos-console" >/dev/null 2>&1; then
+if pgrep -f "bin/slate-console" >/dev/null 2>&1; then
   touch /tmp/jarvis-voice-trigger
   sleep 2
-  WID=$(xwininfo -root -children 2>/dev/null | awk '/"RoboOS": \("roboos-console"/{print $1; exit}')
+  WID=$(xwininfo -root -children 2>/dev/null | awk '/"Slate Assistant": \("slate-console"/{print $1; exit}')
   if [ -z "$WID" ]; then
-    systemctl --user restart roboos-console >/dev/null 2>&1
+    systemctl --user restart slate-console >/dev/null 2>&1
   elif ! xwininfo -id "$WID" 2>/dev/null | grep -q "IsViewable"; then
-    systemctl --user restart roboos-console >/dev/null 2>&1
+    systemctl --user restart slate-console >/dev/null 2>&1
   fi
   exit 0
 fi
 
-exec /home/shon/.local/bin/roboos-console "$@"
+exec /home/shon/.local/bin/slate-console "$@"

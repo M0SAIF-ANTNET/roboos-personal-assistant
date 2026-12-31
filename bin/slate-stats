@@ -1,6 +1,6 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
 # -*- coding: utf-8 -*-
-"""RoboOS stats: a small always-on-top panel with the numbers he asked for."""
+"""Slate Assistant stats: a small always-on-top panel with the numbers he asked for."""
 import datetime
 import os
 import subprocess

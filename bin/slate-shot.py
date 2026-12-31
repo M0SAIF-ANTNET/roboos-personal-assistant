@@ -10,11 +10,11 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
-out = sys.argv[1] if len(sys.argv) > 1 else "/tmp/roboos-screen.png"
+out = sys.argv[1] if len(sys.argv) > 1 else "/tmp/slate-screen.png"
 limit = int(sys.argv[2]) if len(sys.argv) > 2 else 90
 
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-token = "roboos%d" % os.getpid()
+token = "slate%d" % os.getpid()
 sender = bus.get_unique_name()[1:].replace(".", "_")
 handle = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, token)
 

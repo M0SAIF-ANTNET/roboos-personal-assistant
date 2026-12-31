@@ -1,5 +1,5 @@
 [Unit]
-Description=RoboOS console window
+Description=Slate Assistant console window
 After=graphical-session.target
 
 [Service]
@@ -8,7 +8,7 @@ Environment=DISPLAY=:1
 Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-ExecStart=/home/shon/.local/share/jarvis/.venv/bin/python /home/shon/.local/bin/roboos-console
+ExecStart=/home/shon/.local/share/jarvis/.venv/bin/python /home/shon/.local/bin/slate-console
 Restart=on-failure
 RestartSec=3
 

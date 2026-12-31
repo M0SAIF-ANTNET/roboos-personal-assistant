@@ -10,7 +10,7 @@ import sys
 import time
 import urllib.request
 
-PORT = int(os.environ.get("ROBOOS_CDP_PORT", "9222"))
+PORT = int(os.environ.get("SLATE_CDP_PORT", "9222"))
 
 
 def http_json(path):
@@ -18,7 +18,7 @@ def http_json(path):
         return json.loads(r.read().decode("utf-8"))
 
 
-TAB_FILE = "/tmp/roboos-tab"
+TAB_FILE = "/tmp/slate-tab"
 
 
 def _tabs():

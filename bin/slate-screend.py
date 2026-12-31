@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
-"""RoboOS screen share: one permission, then a live view of the screen."""
+"""Slate Assistant screen share: one permission, then a live view of the screen."""
 import os
 import sys
 import time
@@ -14,10 +14,10 @@ Gst.init(None)
 
 STATE = os.path.expanduser("~/.local/share/jarvis")
 TOKEN_FILE = os.path.join(STATE, "screencast.token")
-REQ = "/tmp/roboos-grab.req"
-OUT = "/tmp/roboos-screen.png"
-READY = "/tmp/roboos-screen.ready"
-LOG = "/tmp/roboos-screend.log"
+REQ = "/tmp/slate-grab.req"
+OUT = "/tmp/slate-screen.png"
+READY = "/tmp/slate-screen.ready"
+LOG = "/tmp/slate-screend.log"
 
 PORTAL = "org.freedesktop.portal.Desktop"
 PATH = "/org/freedesktop/portal/desktop"
@@ -84,7 +84,7 @@ def open_session():
     log("session=%s" % session)
     parent = ""
     try:
-        with open("/tmp/roboos-winid") as f:
+        with open("/tmp/slate-winid") as f:
             wid = f.read().strip()
         if wid:
             parent = "x11:" + wid

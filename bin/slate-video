@@ -1,6 +1,6 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
 # -*- coding: utf-8 -*-
-"""RoboOS video: an Arabic brief becomes a rendered manim clip.
+"""Slate Assistant video: an Arabic brief becomes a rendered manim clip.
 
 --parts N renders N scenes and joins them into one file.
 """
@@ -16,7 +16,7 @@ HOME = os.path.expanduser("~")
 PROJ = os.path.join(HOME, "Work/Tools/manim-projects")
 MANIM = os.path.join(HOME, ".local/bin/manim")
 OLLAMA = "http://localhost:11434/api/generate"
-MODEL = os.environ.get("ROBOOS_CODE_MODEL", "qwen2.5-coder:7b")
+MODEL = os.environ.get("SLATE_CODE_MODEL", "qwen2.5-coder:7b")
 LOG = "/tmp/jarvis-video.log"
 
 
@@ -96,7 +96,7 @@ def main():
         del args[i:i + 2]
     brief = " ".join(args).strip()
     if not brief:
-        print("usage: roboos-video [--parts N] <brief>")
+        print("usage: slate-video [--parts N] <brief>")
         return 2
     os.makedirs(PROJ, exist_ok=True)
     slug = "v" + time.strftime("%y%m%d%H%M%S")
@@ -133,7 +133,7 @@ def main():
                 joined = os.path.join(PROJ, slug + "-full.mp4")
                 if join(clips, joined):
                     final = joined
-            subprocess.run([os.path.join(HOME, ".local/bin/roboos-send-file"), final,
+            subprocess.run([os.path.join(HOME, ".local/bin/slate-send-file"), final,
                             "الفيديو: " + brief[:60]], capture_output=True, text=True, timeout=180)
             print("تم. الفيديو: " + final)
             return 0

@@ -1,6 +1,6 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
 # -*- coding: utf-8 -*-
-"""RoboOS job engine: long, boring tasks that keep going across hours and reboots.
+"""Slate Assistant job engine: long, boring tasks that keep going across hours and reboots.
 
 State lives in ~/.local/share/jarvis/jobs/<id>.json, so a job resumes after a
 crash or a reboot. A systemd timer calls `run` every few minutes; each run
@@ -22,7 +22,7 @@ ENV = os.path.join(HOME, ".config/jarvis/jarvis.env")
 STATE = os.path.join(DATA, "proactive.json")
 LOG = "/tmp/jarvis-jobs.log"
 OLLAMA = "http://localhost:11434/api/generate"
-MODEL = os.environ.get("ROBOOS_PLAN_MODEL", "qwen2.5-coder:7b")
+MODEL = os.environ.get("SLATE_PLAN_MODEL", "qwen2.5-coder:7b")
 MODEL_FALLBACK = "qwen2.5:3b"
 
 
@@ -55,7 +55,7 @@ def chat_id():
 
 
 def send_tg(text):
-    tok, chat = env_val("ROBOOS_TG_TOKEN"), chat_id()
+    tok, chat = env_val("SLATE_TG_TOKEN"), chat_id()
     if not tok or not chat:
         log("no telegram credentials")
         return False
@@ -197,7 +197,7 @@ def all_jobs():
 def cmd_add(argv):
     goal = " ".join(argv).strip()
     if not goal:
-        print("usage: roboos-jobs add <goal>")
+        print("usage: slate-jobs add <goal>")
         return 2
     steps = plan_steps(goal)
     if not steps:

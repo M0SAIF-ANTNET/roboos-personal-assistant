@@ -7,7 +7,7 @@ import subprocess
 import sys
 import urllib.parse
 
-BROWSE = "/home/shon/.local/bin/roboos-browse"
+BROWSE = "/home/shon/.local/bin/slate-browse"
 
 
 def b(*a, timeout=90):
@@ -30,7 +30,7 @@ def links():
 def main():
     q = " ".join(sys.argv[1:]).strip()
     if not q:
-        print("usage: roboos-research <question>")
+        print("usage: slate-research <question>")
         return 1
     b("open", "https://www.google.com/search?q=" + urllib.parse.quote_plus(q))
     page = b("text")

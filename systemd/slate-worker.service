@@ -1,9 +1,9 @@
 [Unit]
-Description=RoboOS background task worker
+Description=Slate Assistant background task worker
 After=default.target
 
 [Service]
-ExecStart=/home/shon/.local/bin/roboos-worker
+ExecStart=/home/shon/.local/bin/slate-worker
 Restart=always
 RestartSec=10
 

@@ -1,5 +1,5 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
-"""RoboOS background worker: grinds through the task queue one task at a time."""
+"""Slate Assistant background worker: grinds through the task queue one task at a time."""
 import importlib.machinery
 import importlib.util
 import os
@@ -24,7 +24,7 @@ def log(msg):
         pass
 
 
-print("roboos-worker: started", flush=True)
+print("slate-worker: started", flush=True)
 while True:
     try:
         try:

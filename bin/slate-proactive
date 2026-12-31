@@ -1,6 +1,6 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
 # -*- coding: utf-8 -*-
-"""RoboOS proactive assistant."""
+"""Slate Assistant proactive assistant."""
 import json
 import os
 import re
@@ -14,7 +14,7 @@ HOME = os.path.expanduser("~")
 DATA = os.path.join(HOME, ".local/share/jarvis")
 STATE = os.path.join(DATA, "proactive.json")
 TASKS = os.path.join(DATA, "tasks.json")
-BROWSE = os.path.join(HOME, ".local/bin/roboos-browse")
+BROWSE = os.path.join(HOME, ".local/bin/slate-browse")
 LOG = "/tmp/jarvis-proactive.log"
 ENV_FILE = os.path.join(HOME, ".config/jarvis/jarvis.env")
 
@@ -44,7 +44,7 @@ def load_env():
                 vals[k.strip()] = v.strip().strip('"').strip("'")
     except OSError:
         pass
-    for k in ("ROBOOS_TG_TOKEN", "ROBOOS_TG_CHAT"):
+    for k in ("SLATE_TG_TOKEN", "SLATE_TG_CHAT"):
         if os.environ.get(k):
             vals[k] = os.environ[k]
     return vals
@@ -76,14 +76,14 @@ def load_json(path, default):
 
 def notify(title, body):
     try:
-        subprocess.run(["notify-send", "-a", "RoboOS", title, body], timeout=10)
+        subprocess.run(["notify-send", "-a", "Slate Assistant", title, body], timeout=10)
     except Exception as e:
         log("notify failed: %r" % (e,))
 
 
 def tg_send(env, text):
-    tok = env.get("ROBOOS_TG_TOKEN")
-    chat = env.get("ROBOOS_TG_CHAT")
+    tok = env.get("SLATE_TG_TOKEN")
+    chat = env.get("SLATE_TG_CHAT")
     if not tok or not chat:
         return False
     data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
@@ -99,7 +99,7 @@ def tg_send(env, text):
 
 def browse(args, timeout=60):
     env = dict(os.environ)
-    env["ROBOOS_CDP_PORT"] = "9222"
+    env["SLATE_CDP_PORT"] = "9222"
     cmd = [BROWSE] + list(args)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
@@ -180,7 +180,7 @@ def task_candidates():
 
 
 def discover_chat(env):
-    tok = env.get("ROBOOS_TG_TOKEN")
+    tok = env.get("SLATE_TG_TOKEN")
     if not tok:
         return None
     req = urllib.request.Request("https://api.telegram.org/bot%s/getUpdates" % tok)
@@ -385,9 +385,9 @@ def main():
         if dry:
             print("DRY:", msg)
             return
-        chat = env.get("ROBOOS_TG_CHAT") or st.get("chat")
+        chat = env.get("SLATE_TG_CHAT") or st.get("chat")
         if chat:
-            env["ROBOOS_TG_CHAT"] = chat
+            env["SLATE_TG_CHAT"] = chat
         phone_recent = (now - st.get("bot_touch", 0)) < 30 * 60
         want_phone = phone_recent or not at_laptop()
         ok = tg_send(env, msg) if (want_phone and chat) else False

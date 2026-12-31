@@ -1,6 +1,6 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
 # -*- coding: utf-8 -*-
-"""RoboOS: one window. Voice first, typing optional, task queue, sessions with shared memory."""
+"""Slate Assistant: one window. Voice first, typing optional, task queue, sessions with shared memory."""
 import importlib.machinery
 import importlib.util
 import json
@@ -573,9 +573,9 @@ class Console(QWidget):
         if not self._taskmode:
             self.queue.hide()
             return
-        if os.path.exists("/tmp/roboos-hide"):
+        if os.path.exists("/tmp/slate-hide"):
             try:
-                os.remove("/tmp/roboos-hide")
+                os.remove("/tmp/slate-hide")
             except OSError:
                 pass
             try:
@@ -784,7 +784,7 @@ class Console(QWidget):
         self.resize(928, 720)
         self.move(scr.x() + (scr.width() - 928) // 2, scr.y() + scr.height() - 720 - 20)
         self._enter_compact()
-        self._set_status("Say: RoboOS", "#7d879c")
+        self._set_status("Say: Slate Assistant", "#7d879c")
 
     def rename_session(self):
         d = _load(self.path)
@@ -1007,7 +1007,7 @@ if __name__ == "__main__":
     _others = []
     if not os.environ.get("INVOCATION_ID"):
         try:
-            _out = _sp.run(["pgrep", "-f", "bin/roboos-console"], capture_output=True,
+            _out = _sp.run(["pgrep", "-f", "bin/slate-console"], capture_output=True,
                            text=True, timeout=5).stdout
             _others = [p for p in _out.split() if p.isdigit() and int(p) != _me]
         except Exception:
@@ -1015,16 +1015,16 @@ if __name__ == "__main__":
     if _others:
         sys.exit(0)
     app = QApplication(sys.argv)
-    app.setApplicationName("RoboOS")
+    app.setApplicationName("Slate Assistant")
     w = Console()
     w.show()
     try:
-        with open("/tmp/roboos-winid", "w") as f:
+        with open("/tmp/slate-winid", "w") as f:
             f.write("0x%x" % int(w.winId()))
     except Exception:
         pass
     try:
-        with open("/tmp/roboos-xenv", "w") as f:
+        with open("/tmp/slate-xenv", "w") as f:
             f.write("DISPLAY=" + os.environ.get("DISPLAY", ":0") + "\n")
             f.write("XAUTHORITY=" + os.environ.get("XAUTHORITY", "") + "\n")
     except Exception:

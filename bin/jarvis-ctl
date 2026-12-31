@@ -529,7 +529,7 @@ def _llm_json(prompt, timeout=150, system=None, model=None):
 
 
 POWER_SYSTEM = (
-    "You are RoboOS, a voice assistant that controls a Linux desktop for its owner. "
+    "You are Slate Assistant, a voice assistant that controls a Linux desktop for its owner. "
     "Answer ONLY in JSON with keys cmd, say and reply. "
     "Language rule: if the user wrote Arabic, say and reply MUST be in Egyptian Arabic. "
     "If the user wrote English, answer in English. Never use Chinese, Japanese or Korean characters, not one. "
@@ -665,7 +665,7 @@ def _clean(t):
 
 
 AGENT_SYSTEM = (
-    "You are RoboOS, an autonomous agent controlling the owner's Linux desktop. You achieve a goal in steps. "
+    "You are Slate Assistant, an autonomous agent controlling the owner's Linux desktop. You achieve a goal in steps. "
     "Every reply is ONLY JSON with keys: thought, command, done, say. "
     "thought: one short sentence of reasoning. command: exactly one bash command to run now, or empty. "
     "done: true when the goal is finished (or needs nothing more), else false. "
@@ -699,7 +699,7 @@ def answer_once(text):
     """One streaming model call - speak the first sentence before the rest lands."""
     ctx = ("Current time: " + time.strftime("%A %d %B %Y, %I:%M %p") + ".\n"
            + context_block() + "Question: " + text)
-    sys_p = ("You are RoboOS, a voice assistant on the owner's laptop. The owner speaks Egyptian Arabic. "
+    sys_p = ("You are Slate Assistant, a voice assistant on the owner's laptop. The owner speaks Egyptian Arabic. "
              "Answer in Egyptian colloquial Arabic, in one or two short spoken sentences, directly, "
              "with no preamble and no filler. If you are unsure, say you are not sure. "
              "Never write Chinese, Japanese or Korean characters. "
@@ -994,7 +994,7 @@ def _session_env():
 
 
 def notify(text, speak_it=True):
-    """RoboOS starts the conversation: window line, desktop popup, spoken aloud."""
+    """Slate Assistant starts the conversation: window line, desktop popup, spoken aloud."""
     text = (text or "").strip()
     if not text:
         return ""
@@ -1003,7 +1003,7 @@ def notify(text, speak_it=True):
     except Exception:
         pass
     try:
-        subprocess.Popen(["notify-send", "-a", "RoboOS", "-t", "12000", "روبوس", text],
+        subprocess.Popen(["notify-send", "-a", "Slate Assistant", "-t", "12000", "روبوس", text],
                          env=_session_env(), stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
     except Exception as e:
@@ -1204,7 +1204,7 @@ def write_code(text):
         ext = ".html"
     elif "#!/bin/bash" in low:
         ext = ".sh"
-    name = "roboos_" + time.strftime("%H%M%S") + ext
+    name = "slate_" + time.strftime("%H%M%S") + ext
     outdir = os.path.expanduser("~/Work/Scripts")
     os.makedirs(outdir, exist_ok=True)
     path = os.path.join(outdir, name)
@@ -1227,13 +1227,13 @@ AGENT_SYSTEM = AGENT_SYSTEM + ("\nلو الهدف فيه أكتر من جزء، 
 
 AGENT_SYSTEM = AGENT_SYSTEM + (
     "\nTo do anything in the owner's browser, drive it from bash with this CLI:\n"
-    "  ~/.local/bin/roboos-browse open URL\n"
-    "  ~/.local/bin/roboos-browse text\n"
-    "  ~/.local/bin/roboos-browse links\n"
-    "  ~/.local/bin/roboos-browse click TARGET\n"
-    "  ~/.local/bin/roboos-browse fill FIELD VALUE\n"
-    "  ~/.local/bin/roboos-browse submit\n"
-    "  ~/.local/bin/roboos-browse eval JS\n"
+    "  ~/.local/bin/slate-browse open URL\n"
+    "  ~/.local/bin/slate-browse text\n"
+    "  ~/.local/bin/slate-browse links\n"
+    "  ~/.local/bin/slate-browse click TARGET\n"
+    "  ~/.local/bin/slate-browse fill FIELD VALUE\n"
+    "  ~/.local/bin/slate-browse submit\n"
+    "  ~/.local/bin/slate-browse eval JS\n"
     "A form is filled one field at a time with fill, then submitted with submit. Always read the page "
     "first with text so you use the real field names, never guess them. Quote every argument that "
     "contains a space or Arabic. Read the output of each command before choosing the next one."
@@ -1244,13 +1244,13 @@ AGENT_SYSTEM = AGENT_SYSTEM + (
     "\nThe goal already contains every value you need: names, numbers, URLs. Never ask the owner for "
     "anything that is already written in the goal, and never reply with only a question when a command "
     "can be run. For a browser task your first command is usually "
-    "~/.local/bin/roboos-browse open <url>, and the last one is usually ~/.local/bin/roboos-browse submit."
+    "~/.local/bin/slate-browse open <url>, and the last one is usually ~/.local/bin/slate-browse submit."
 )
 
 
 AGENT_SYSTEM = AGENT_SYSTEM + (
     "\nWhen a step needs a fact you do not have, or a command fails and you do not know the fix, run: "
-    "~/.local/bin/roboos-research \"your question\" . It searches the owner's own logged-in browser, "
+    "~/.local/bin/slate-research \"your question\" . It searches the owner's own logged-in browser, "
     "opens the best result and prints the page text. Use what it prints, never guess. If the output is "
     "thin, run it again with a sharper question."
 )
@@ -1563,7 +1563,7 @@ def profile_text():
 
 
 def about_me(text):
-    """Answer questions about what RoboOS knows about him."""
+    """Answer questions about what Slate Assistant knows about him."""
     t = (text or "").strip()
     if not re.search("تعرف ايه عني|تعرف إيه عني|معلومات عني|فاكر عني|مين انا|مين أنا|بتعرف عني", t, re.I):
         return None
@@ -1652,7 +1652,7 @@ def whatsapp_web(text):
         if not ensure_browser():
             return "المتصفح مش راضي يفتح."
         env = dict(os.environ)
-        env["ROBOOS_CDP_PORT"] = str(CDP_PORT)
+        env["SLATE_CDP_PORT"] = str(CDP_PORT)
         try:
             subprocess.run([BROWSE_BIN, "open", "https://web.whatsapp.com"], env=env,
                            timeout=90, capture_output=True, text=True)
@@ -1670,18 +1670,18 @@ def whatsapp_web(text):
     if not who:
         return "فتحت واتساب ويب."
     try:
-        with open("/tmp/roboos-who.txt", "w") as f:
+        with open("/tmp/slate-who.txt", "w") as f:
             f.write(who)
-        with open("/tmp/roboos-msg.txt", "w") as f:
+        with open("/tmp/slate-msg.txt", "w") as f:
             f.write(msg)
     except OSError:
         pass
     script = ("sleep 2; xdotool search --name WhatsApp | head -1 | xargs -r xdotool windowactivate --sync; "
               "sleep 1; xdotool key --clearmodifiers ctrl+f; sleep 1; "
-              "xclip -selection clipboard < /tmp/roboos-who.txt; sleep 0.4; "
+              "xclip -selection clipboard < /tmp/slate-who.txt; sleep 0.4; "
               "xdotool key --clearmodifiers ctrl+v; sleep 2.5; xdotool key Return; sleep 2")
     if msg:
-        script += ("; xclip -selection clipboard < /tmp/roboos-msg.txt; sleep 0.4; "
+        script += ("; xclip -selection clipboard < /tmp/slate-msg.txt; sleep 0.4; "
                    "xdotool key --clearmodifiers ctrl+v; sleep 1; xdotool key Return; sleep 1")
     subprocess.Popen(["bash", "-c", script], env=_session_env(),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1711,7 +1711,7 @@ def open_app(text):
         if ensure_browser():
             try:
                 env = dict(os.environ)
-                env["ROBOOS_CDP_PORT"] = str(CDP_PORT)
+                env["SLATE_CDP_PORT"] = str(CDP_PORT)
                 subprocess.run([BROWSE_BIN, "open",
                                 "https://www.instagram.com/direct/inbox/"],
                                env=env, timeout=90)
@@ -1743,18 +1743,18 @@ def open_app(text):
                     msg = parts[1].strip().strip("'\"")
                     msg = re.sub("^رسالة[ ]*", "", msg).strip().strip("'\"")
                 try:
-                    with open("/tmp/roboos-who.txt", "w") as _f:
+                    with open("/tmp/slate-who.txt", "w") as _f:
                         _f.write(who)
-                    with open("/tmp/roboos-msg.txt", "w") as _f:
+                    with open("/tmp/slate-msg.txt", "w") as _f:
                         _f.write(msg or "")
                 except OSError:
                     pass
                 script = ("sleep 5; xdotool key --clearmodifiers ctrl+k; sleep 1.5; "
-                          "xclip -selection clipboard < /tmp/roboos-who.txt; sleep 0.5; "
+                          "xclip -selection clipboard < /tmp/slate-who.txt; sleep 0.5; "
                           "xdotool key --clearmodifiers ctrl+v; sleep 2; "
                           "xdotool key Return; sleep 3")
                 if msg:
-                    script += ("; xclip -selection clipboard < /tmp/roboos-msg.txt; sleep 0.5; "
+                    script += ("; xclip -selection clipboard < /tmp/slate-msg.txt; sleep 0.5; "
                                "xdotool key --clearmodifiers ctrl+v; sleep 1; xdotool key Return")
                 subprocess.Popen(["bash", "-c", script], env=_session_env(),
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1919,9 +1919,9 @@ def camera_shot(text):
         os.makedirs(pics, exist_ok=True)
     except OSError:
         pics = "/tmp"
-    out = os.path.join(pics, "roboos-" + time.strftime("%Y%m%d-%H%M%S") + ".jpg")
+    out = os.path.join(pics, "slate-" + time.strftime("%Y%m%d-%H%M%S") + ".jpg")
     dev = "/dev/video0"
-    tmpd = "/tmp/roboos-cam"
+    tmpd = "/tmp/slate-cam"
     shutil.rmtree(tmpd, ignore_errors=True)
     os.makedirs(tmpd, exist_ok=True)
     if not shutil.which("ffmpeg"):
@@ -2054,7 +2054,7 @@ def settings_ctl(text):
     return None
 
 
-BROWSE_BIN = os.path.expanduser("~/.local/bin/roboos-browse")
+BROWSE_BIN = os.path.expanduser("~/.local/bin/slate-browse")
 CDP_PORT = 9222
 BROWSER_TRIG = re.compile("دوس|اضغط|املا|املأ|الفورم|فورم|اقرا|إقرا|لخص|الصفحه|الصفحة|الصفحه|"
                           "click|fill|submit", re.I)
@@ -2112,7 +2112,7 @@ def _browse(*args, **kw):
     if not _cdp_ok():
         ensure_browser()
     env = dict(os.environ)
-    env["ROBOOS_CDP_PORT"] = str(CDP_PORT)
+    env["SLATE_CDP_PORT"] = str(CDP_PORT)
     timeout = kw.get("timeout", 60)
     try:
         r = subprocess.run([BROWSE_BIN] + [str(a) for a in args], capture_output=True,
@@ -2273,7 +2273,7 @@ def tidy_folder(text):
     return out
 
 
-SHOT_HELPER = os.path.expanduser("~/.local/bin/roboos-shot.py")
+SHOT_HELPER = os.path.expanduser("~/.local/bin/slate-shot.py")
 VLM_MODEL = os.environ.get("JARVIS_VLM", "qwen2.5vl:3b")
 SCREEN_TRIG = re.compile("الشاشة|الشاشه|سكرين ?شوت|سكرين|screenshot|اللي قدامي|اللي قصادي")
 
@@ -2281,7 +2281,7 @@ SCREEN_TRIG = re.compile("الشاشة|الشاشه|سكرين ?شوت|سكري�
 def _gui_env():
     env = dict(os.environ)
     try:
-        with open("/tmp/roboos-xenv") as f:
+        with open("/tmp/slate-xenv") as f:
             for line in f:
                 k, _, v = line.strip().partition("=")
                 if k and v:
@@ -2314,10 +2314,10 @@ def _x11_grab(out):
 
 def capture_screen():
     """Grab the screen. X11 first (no permission), portal as fallback."""
-    out = "/tmp/roboos-screen.png"
+    out = "/tmp/slate-screen.png"
     got = _x11_grab(out)
     if got:
-        small = "/tmp/roboos-screen-small.png"
+        small = "/tmp/slate-screen-small.png"
         try:
             subprocess.run(["ffmpeg", "-y", "-loglevel", "quiet", "-i", got,
                             "-vf", "scale=1024:-2", small], check=False, timeout=30)
@@ -2341,7 +2341,7 @@ def capture_screen():
         return None
     if not os.path.exists(out) or os.path.getsize(out) < 5000:
         return None
-    small = "/tmp/roboos-screen-small.png"
+    small = "/tmp/slate-screen-small.png"
     try:
         subprocess.run(["ffmpeg", "-y", "-loglevel", "quiet", "-i", out,
                         "-vf", "scale=1024:-2", small], check=False, timeout=30)
@@ -2685,7 +2685,7 @@ def research_answer(text):
     q = clean_query(q)
     if not q:
         return None
-    rc, out = _run_shell("~/.local/bin/roboos-research " + shlex.quote(q), timeout=150)
+    rc, out = _run_shell("~/.local/bin/slate-research " + shlex.quote(q), timeout=150)
     if rc != 0 or not (out or "").strip():
         return "مش قادر أدور في النت دلوقتي."
     try:
@@ -2788,7 +2788,7 @@ def make_pdf(text):
     _browse("pdf", pp, timeout=90)
     if not os.path.exists(pp) or os.path.getsize(pp) < 1000:
         return "مش قادر أطلع PDF دلوقتي."
-    rc, sent = _run_shell("~/.local/bin/roboos-send-file " + shlex.quote(pp) +
+    rc, sent = _run_shell("~/.local/bin/slate-send-file " + shlex.quote(pp) +
                           " " + shlex.quote("PDF: " + topic[:60]), timeout=120)
     if "SENT" in (sent or ""):
         return "عملت الـ PDF وبعتّهولك على تليجرام."
@@ -2840,7 +2840,7 @@ def execute_action(text, _no_follow=False):
     if re.search("مهمة طويلة|تاسك طويل|شغل طويل|مهمة كبيرة", text or "", re.I):
         _goal = re.sub(r"^(اعمل|ابدأ|ابدا|شغل|خد)\s+", "", (text or "").strip())
         try:
-            _r = subprocess.run([os.path.expanduser("~/.local/bin/roboos-jobs"), "add", _goal],
+            _r = subprocess.run([os.path.expanduser("~/.local/bin/slate-jobs"), "add", _goal],
                                 capture_output=True, text=True, timeout=240)
             _jid = ((_r.stdout or "").strip().splitlines() or [""])[-1].strip()
         except Exception:
@@ -3389,8 +3389,8 @@ def doctor():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "assist" and not os.environ.get("ROBOOS_PILL"):
-        _ui = os.path.join(os.path.expanduser("~"), ".local/bin/roboos-ui")
+    if len(sys.argv) > 1 and sys.argv[1] == "assist" and not os.environ.get("SLATE_PILL"):
+        _ui = os.path.join(os.path.expanduser("~"), ".local/bin/slate-ui")
         if os.path.exists(_ui):
             os.execv(_ui, [_ui])
     if len(sys.argv) > 1 and sys.argv[1] in ("doctor", "--doctor"):

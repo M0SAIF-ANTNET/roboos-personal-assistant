@@ -1,12 +1,12 @@
 [Unit]
-Description=RoboOS Telegram bot
+Description=Slate Assistant Telegram bot
 After=network-online.target
 
 [Service]
 Type=simple
 Environment=DISPLAY=:1
 Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
-ExecStart=/home/shon/.local/bin/roboos-bot
+ExecStart=/home/shon/.local/bin/slate-bot
 Restart=always
 RestartSec=5
 

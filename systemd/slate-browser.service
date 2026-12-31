@@ -1,11 +1,11 @@
 [Unit]
-Description=Brave with CDP for RoboOS
+Description=Brave with CDP for Slate Assistant
 After=graphical-session.target
 
 [Service]
 Type=simple
 Environment=HOME=/home/shon
-ExecStart=%h/.local/bin/roboos-browser-start
+ExecStart=%h/.local/bin/slate-browser-start
 Restart=on-failure
 RestartSec=10
 KillMode=process

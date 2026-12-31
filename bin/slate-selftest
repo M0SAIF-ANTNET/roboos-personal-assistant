@@ -1,6 +1,6 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
 # -*- coding: utf-8 -*-
-"""RoboOS self-test: what actually works right now."""
+"""Slate Assistant self-test: what actually works right now."""
 import importlib.machinery
 import importlib.util
 import json
@@ -32,9 +32,9 @@ def svc(unit):
 
 def main():
     rec("daemon", svc("jarvis-daemon"))
-    rec("bot", svc("roboos-bot"))
-    rec("tunnel", svc("roboos-tunnel"))
-    rec("browser-service", svc("roboos-browser"))
+    rec("bot", svc("slate-bot"))
+    rec("tunnel", svc("slate-tunnel"))
+    rec("browser-service", svc("slate-browser"))
     try:
         with urllib.request.urlopen("http://localhost:9222/json/version", timeout=6) as r:
             rec("cdp", True, json.loads(r.read().decode()).get("Browser", ""))
@@ -76,7 +76,7 @@ def main():
 
     try:
         spec2 = importlib.util.spec_from_loader(
-            "rp", importlib.machinery.SourceFileLoader("rp", os.path.join(HOME, ".local/bin/roboos-proactive")))
+            "rp", importlib.machinery.SourceFileLoader("rp", os.path.join(HOME, ".local/bin/slate-proactive")))
         rp = importlib.util.module_from_spec(spec2)
         spec2.loader.exec_module(rp)
         rows = rp.email_unread()
@@ -87,14 +87,14 @@ def main():
         rec("email-read", False, e)
 
     try:
-        jobs = os.path.join(HOME, ".local/bin/roboos-jobs")
+        jobs = os.path.join(HOME, ".local/bin/slate-jobs")
         subprocess.run([jobs, "list"], capture_output=True, text=True, timeout=30)
         rec("jobs-engine", True)
     except Exception as e:
         rec("jobs-engine", False, e)
 
     try:
-        r = subprocess.run([os.path.join(HOME, ".local/bin/roboos-proactive"), "--dry"],
+        r = subprocess.run([os.path.join(HOME, ".local/bin/slate-proactive"), "--dry"],
                            capture_output=True, text=True, timeout=200)
         rec("proactive", "DRY:" in (r.stdout or "") or "nothing" in (r.stdout or ""), (r.stdout or "").strip()[:100])
     except Exception as e:

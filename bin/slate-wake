@@ -1,5 +1,5 @@
 #!/home/shon/.local/share/jarvis/.venv/bin/python
-"""RoboOS wake word listener (Arabic, Vosk)."""
+"""Slate Assistant wake word listener (Arabic, Vosk)."""
 import json
 import os
 import queue
@@ -12,10 +12,10 @@ from vosk import KaldiRecognizer, Model, SetLogLevel
 
 SetLogLevel(-1)
 HOME = os.path.expanduser("~")
-MODEL_DIR = os.environ.get("ROBOOS_VOSK", os.path.join(HOME, ".local/share/jarvis/vosk-ar"))
+MODEL_DIR = os.environ.get("SLATE_VOSK", os.path.join(HOME, ".local/share/jarvis/vosk-ar"))
 BIN = os.path.join(HOME, ".local/bin/jarvis-ctl")
 LOG = "/tmp/jarvis-wake.log"
-TRIGGER = re.compile("(وبوس|روبوس|روبوز|روموس|روبس|robos|robus)", re.I)
+TRIGGER = re.compile("(سليت|سلايت|سلاد|slate|slet|وبوس|روبوس|روبوز|روموس|روبس|robos|robus)", re.I)
 
 model = Model(MODEL_DIR)
 rec = KaldiRecognizer(model, 16000)
@@ -42,7 +42,7 @@ def launch():
         open(TRIG, "w").close()
     except OSError:
         pass
-    running = subprocess.call(["pgrep", "-f", "bin/roboos-console"],
+    running = subprocess.call(["pgrep", "-f", "bin/slate-console"],
                               stdout=subprocess.DEVNULL) == 0
     closed_recently = False
     try:
@@ -52,7 +52,7 @@ def launch():
     except OSError:
         closed_recently = False
     if not running and not closed_recently:
-        ui = os.path.join(HOME, ".local/bin/roboos-ui")
+        ui = os.path.join(HOME, ".local/bin/slate-ui")
         if os.path.exists(ui):
             subprocess.Popen([ui], start_new_session=True, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
@@ -62,7 +62,7 @@ def launch():
                              stdin=subprocess.DEVNULL)
 
 
-print("roboos-wake: listening", flush=True)
+print("slate-wake: listening", flush=True)
 last = 0.0
 with sd.RawInputStream(samplerate=16000, blocksize=8000, dtype="int16",
                        channels=1, callback=cb):

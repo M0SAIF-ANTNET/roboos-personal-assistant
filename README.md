@@ -6,7 +6,7 @@ No cloud account sits behind it. Speech recognition runs locally, the language m
 
 Built for Arabic first, because that is where most assistants fall apart: it listens in Arabic, answers in Arabic, and switches to an English voice mid-sentence when the reply contains English words.
 
-> The project is called Slate Assistant. The script and unit file names keep their earlier `roboos-` prefix (`bin/roboos-bot`, `systemd/roboos-wake.service`, `ROBOOS_TG_TOKEN`), because renaming them would break existing installs and the environment file you already have.
+> The project is called Slate Assistant. The script and unit file names keep their earlier `slate-` prefix (`bin/slate-bot`, `systemd/slate-wake.service`, `SLATE_TG_TOKEN`), because renaming them would break existing installs and the environment file you already have.
 
 ---
 
@@ -37,21 +37,21 @@ Built for Arabic first, because that is where most assistants fall apart: it lis
          ▼
   ┌──────────────┐   text    ┌────────────────────────────────────┐
   │ jarvis-daemon│──────────▶│            jarvis-ctl              │
-  │ roboos-wake  │  speech   │  intent router → action or LLM     │
+  │ slate-wake  │  speech   │  intent router → action or LLM     │
   └──────────────┘           │  memory · history · planning       │
                              └───────┬──────────────────┬─────────┘
                                      │ actions          │ replies
                      ┌───────────────┼──────────┐       ▼
                      ▼               ▼          ▼   ┌──────────┐
               xdotool / gsettings  CDP browser  sh  │ TTS      │
-              apps · settings      roboos-browse    │ ar + en  │
+              apps · settings      slate-browse    │ ar + en  │
                                                    └──────────┘
         ┌─────────────────────┐   ┌──────────────────────┐
-        │ roboos-console (Qt) │   │ roboos-bot (Telegram)│
+        │ slate-console (Qt) │   │ slate-bot (Telegram)│
         │ the window you see  │   │ the phone you carry  │
         └─────────────────────┘   └──────────────────────┘
                     ▲                        ▲
-                    └──── roboos-proactive ──┘  every 20 minutes
+                    └──── slate-proactive ──┘  every 20 minutes
 ```
 
 Two ideas hold the design together:
@@ -104,10 +104,10 @@ Everything lives in `~/.config/jarvis/jarvis.env`. Nothing is hardcoded, and no 
 | `JARVIS_CITY` | Used by the weather answer |
 | `JARVIS_POWER` | `1` enables the shell-command mode |
 | `JARVIS_CONFIRM` | `1` requires spoken confirmation before a command runs |
-| `ROBOOS_TG_TOKEN` | Telegram bot token from @BotFather |
-| `ROBOOS_VOSK` | Path to the Vosk Arabic model directory |
+| `SLATE_TG_TOKEN` | Telegram bot token from @BotFather |
+| `SLATE_VOSK` | Path to the Vosk Arabic model directory |
 
-`ROBOOS_*` names are kept from earlier versions so an existing `jarvis.env` keeps working.
+`SLATE_*` names are kept from earlier versions so an existing `jarvis.env` keeps working.
 
 ## Components
 
@@ -115,19 +115,19 @@ Everything lives in `~/.config/jarvis/jarvis.env`. Nothing is hardcoded, and no 
 | --- | --- |
 | `bin/jarvis-ctl` | The engine: intent routing, actions, LLM, TTS, memory, history |
 | `bin/jarvis-daemon` | Wake-word listener and recorder |
-| `bin/roboos-wake` | Wake-word process; launches the window on a hotword |
-| `bin/roboos-console` | The PySide6 overlay window |
-| `bin/roboos-ui` | Thin launcher for the console |
-| `bin/roboos-worker` | Queue worker: queued tasks and reminders |
-| `bin/roboos-bot` | Telegram bot |
-| `bin/roboos-proactive` | Proactive check engine |
-| `bin/roboos-browse` | Chrome DevTools Protocol driver, standard library only |
-| `bin/roboos-screend.py`, `bin/roboos-shot.py` | Screen capture helpers |
-| `bin/roboos-jobs` | Long-task engine: plans steps, runs them, keeps state on disk |
-| `bin/roboos-video` | Brief to Manim scene to rendered mp4 |
-| `bin/roboos-stats` | Desktop stats panel (PySide6) |
-| `bin/roboos-selftest` | Checks every service and capability, prints a pass/fail table |
-| `bin/roboos-browser-start` | Starts Brave with the DevTools port, only when it is not already up |
+| `bin/slate-wake` | Wake-word process; launches the window on a hotword |
+| `bin/slate-console` | The PySide6 overlay window |
+| `bin/slate-ui` | Thin launcher for the console |
+| `bin/slate-worker` | Queue worker: queued tasks and reminders |
+| `bin/slate-bot` | Telegram bot |
+| `bin/slate-proactive` | Proactive check engine |
+| `bin/slate-browse` | Chrome DevTools Protocol driver, standard library only |
+| `bin/slate-screend.py`, `bin/slate-shot.py` | Screen capture helpers |
+| `bin/slate-jobs` | Long-task engine: plans steps, runs them, keeps state on disk |
+| `bin/slate-video` | Brief to Manim scene to rendered mp4 |
+| `bin/slate-stats` | Desktop stats panel (PySide6) |
+| `bin/slate-selftest` | Checks every service and capability, prints a pass/fail table |
+| `bin/slate-browser-start` | Starts Brave with the DevTools port, only when it is not already up |
 | `systemd/` | User units, the proactive timer, the job runner timer, and the port guard |
 
 ## Requirements
@@ -150,12 +150,12 @@ cd slate-assistant
 cp config/jarvis.env.example ~/.config/jarvis/jarvis.env
 $EDITOR ~/.config/jarvis/jarvis.env
 jarvis-ctl doctor
-systemctl --user enable --now roboos-console roboos-wake roboos-worker roboos-proactive.timer
+systemctl --user enable --now slate-console slate-wake slate-worker slate-proactive.timer
 ```
 
 `jarvis-ctl doctor` checks the machine for the pieces each feature needs and tells you exactly what is missing.
 
-The Vosk Arabic model is not bundled, because it is a large download. Point `ROBOOS_VOSK` at a model directory, or place it at `~/.local/share/jarvis/vosk-ar`.
+The Vosk Arabic model is not bundled, because it is a large download. Point `SLATE_VOSK` at a model directory, or place it at `~/.local/share/jarvis/vosk-ar`.
 
 ## Security model
 
@@ -165,7 +165,7 @@ The Vosk Arabic model is not bundled, because it is a large download. Point `ROB
 - **The browser is yours.** It attaches to your own profile over the DevTools port, in its own tab, and leaves your other tabs alone.
 - **Actions verify.** Anything that leaves the machine reports back before the assistant says it is done.
 - **Home stays clean.** Every job step runs inside the scratch directory, and a guard moves anything a step creates at the top level of the home directory into scratch.
-- **Dev database ports stay local.** `roboos-dbguard` drops outside traffic to 6379 and 5433 so Redis and Postgres containers are reachable from the machine only.
+- **Dev database ports stay local.** `slate-dbguard` drops outside traffic to 6379 and 5433 so Redis and Postgres containers are reachable from the machine only.
 
 ## Limitations
 
